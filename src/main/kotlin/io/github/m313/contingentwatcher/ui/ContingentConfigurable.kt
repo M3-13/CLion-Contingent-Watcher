@@ -13,6 +13,7 @@ import com.intellij.ui.dsl.builder.panel
 import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
 import io.github.m313.contingentwatcher.core.Appearance
 import io.github.m313.contingentwatcher.core.Endpoints
+import io.github.m313.contingentwatcher.core.WorkDays
 import io.github.m313.contingentwatcher.l10n.L10n
 import io.github.m313.contingentwatcher.services.BillingService
 import io.github.m313.contingentwatcher.services.ContingentService
@@ -165,7 +166,7 @@ class ContingentConfigurable : BoundConfigurable("Copilot Contingent Watcher") {
     private fun setWorkDay(day: Int, on: Boolean) {
         val days = settings.workDays.toMutableSet()
         if (on) days.add(day) else days.remove(day)
-        if (days.isNotEmpty()) s.workDays = days.sorted().map { ContingentSettings.WEEKDAY_IDS[it] }.toMutableList()
+        if (days.isNotEmpty()) s.workDays = days.sorted().map { WorkDays.IDS[it] }.toMutableList()
     }
 
     override fun apply() {

@@ -176,7 +176,7 @@ class ContingentService : Disposable {
         val started = System.currentTimeMillis()
         refresh {
             val rest = MIN_SPINNER_MS - (System.currentTimeMillis() - started)
-            val finish = {
+            val finish = Runnable {
                 refreshing = false
                 render()
                 done?.invoke()
@@ -188,7 +188,7 @@ class ContingentService : Disposable {
                     TimeUnit.MILLISECONDS,
                 )
             } else {
-                finish()
+                finish.run()
             }
         }
     }
