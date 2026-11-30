@@ -1,6 +1,5 @@
 package io.github.m313.contingentwatcher.ui
 
-import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.intellij.openapi.Disposable
@@ -13,40 +12,52 @@ import com.intellij.openapi.util.Key
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
 import com.intellij.openapi.wm.ToolWindowManager
+import com.intellij.openapi.wm.ex.ToolWindowManagerListener
 import com.intellij.ui.content.ContentFactory
-import io.github.m313.contingentwatcher.btw.BtwHub
 import io.github.m313.contingentwatcher.btw.BtwRunner
+import io.github.m313.contingentwatcher.btw.BtwSession
 import io.github.m313.contingentwatcher.btw.BtwView
 import io.github.m313.contingentwatcher.btw.EditorSnapshot
 import io.github.m313.contingentwatcher.l10n.L10n
+import io.github.m313.contingentwatcher.services.SettingsListener
 import java.awt.datatransfer.StringSelection
 import javax.swing.JComponent
 
 /**
- * The "btw" window: answers to side questions stream here, beside the editor
- * (or in its own window), so they are visible without being mixed into the
- * main task. Session only: nothing is persisted.
+ * The btw window: a narrow tool window beside the editor for ONE quick side
+ * question about the current Copilot session (web/btw.js). A new question
+ * replaces the answer; Esc or ✕ closes the window and returns to the chat.
+ * The browser is created once per project and kept while the window is hidden.
  */
-class BtwPanel(private val project: Project, parent: Disposable) : Disposable, BtwView {
-    private val hub = BtwHub.instance
+class BtwPanel(private val project: Project, private val toolWindow: ToolWindow, parent: Disposable) : Disposable, BtwView {
+    private val session = BtwSession.getInstance(project)
 
     @Volatile
     private var ready = false
     private var pendingFocus: String? = null
     private var hasPendingFocus = false
+    private var language = L10n.language
+    private var wasVisible = toolWindow.isVisible
 
     private val web = WebPanel(this, script = "btw.js", style = "btw.css", title = L10n.t("btw"), onMessage = ::onMessage)
 
     val component: JComponent get() = web.component
 
-    private var language = L10n.language
-
     init {
         Disposer.register(parent, this)
-        hub.attach(this)
+        session.attach(this)
+        val bus = project.messageBus.connect(this)
+        bus.subscribe(ToolWindowManagerListener.TOPIC, object : ToolWindowManagerListener {
+            override fun stateChanged(toolWindowManager: ToolWindowManager) {
+                val visible = !toolWindow.isDisposed && toolWindow.isVisible
+                if (visible == wasVisible) return
+                wasVisible = visible
+                if (visible) session.refreshHeader() else forget()
+            }
+        })
         ApplicationManager.getApplication().messageBus.connect(this).subscribe(
-            io.github.m313.contingentwatcher.services.SettingsListener.TOPIC,
-            io.github.m313.contingentwatcher.services.SettingsListener {
+            SettingsListener.TOPIC,
+            SettingsListener {
                 if (language != L10n.language) {
                     language = L10n.language
                     ready = false
@@ -54,10 +65,11 @@ class BtwPanel(private val project: Project, parent: Disposable) : Disposable, B
                 }
             },
         )
+        session.refreshHeader()
     }
 
     override fun post(msg: JsonObject) {
-        if (ready) ApplicationManager.getApplication().invokeLater { if (!project.isDisposed) web.post(msg) }
+        ApplicationManager.getApplication().invokeLater { if (ready && !project.isDisposed) web.post(msg) }
     }
 
     /** Focuses the input (optionally prefilled). */
@@ -74,68 +86,84 @@ class BtwPanel(private val project: Project, parent: Disposable) : Disposable, B
         }
     }
 
+    private fun initMessage(withFocus: Boolean) = JsonObject().apply {
+        addProperty("type", "init")
+        add("strings", WebPanel.gson.toJsonTree(strings()))
+        add("header", session.header.toJson())
+        session.card?.let { add("card", it.toJson()) }
+        if (withFocus) add("focus", JsonObject().apply { pendingFocus?.let { addProperty("prefill", it) } })
+    }
+
+    /** The window was hidden: stop and forget the question (as closing the VS Code panel does). */
+    private fun forget() {
+        session.reset()
+        if (ready) web.post(initMessage(false))
+    }
+
     private fun onMessage(msg: JsonElement) {
         val o = if (msg.isJsonObject) msg.asJsonObject else return
         when (o.get("type")?.asString) {
             "ready" -> {
                 ready = true
-                web.post(JsonObject().apply {
-                    addProperty("type", "init")
-                    add("strings", WebPanel.gson.toJsonTree(strings()))
-                    add("cards", JsonArray().also { a -> hub.allCards().forEach { a.add(it.toJson()) } })
-                    if (hasPendingFocus) {
-                        add("focus", JsonObject().apply { pendingFocus?.let { addProperty("prefill", it) } })
-                        web.focus()
-                    }
-                })
+                web.post(initMessage(hasPendingFocus))
+                if (hasPendingFocus) web.focus()
                 hasPendingFocus = false
                 pendingFocus = null
             }
-            "ask" -> o.get("question")?.asString?.trim()?.takeIf { it.isNotEmpty() }?.let { ask(project, it.take(4000), null) }
-            "copy" -> o.get("text")?.asString?.let { CopyPasteManager.getInstance().setContents(StringSelection(it)) }
-            "cancel" -> o.get("id")?.asString?.let { hub.cancel(it) }
-            "clear" -> hub.clear()
-            "openSettings" -> Ui.openSettings(project)
+            "ask" -> o.get("question")?.takeIf { it.isJsonPrimitive }?.asString?.trim()?.takeIf { it.isNotEmpty() }?.let { ask(project, it, null) }
+            "stop" -> session.stop()
+            "copy" -> o.get("text")?.takeIf { it.isJsonPrimitive }?.asString?.let { CopyPasteManager.getInstance().setContents(StringSelection(it)) }
+            "close" -> close()
+            "chooseModel" -> session.chooseModel()
         }
     }
 
+    /** Hides the window and returns the focus to the Copilot chat if it is open, else to the editor. */
+    private fun close() {
+        val twm = ToolWindowManager.getInstance(project)
+        toolWindow.hide(null)
+        val chat = COPILOT_CHAT_IDS.firstNotNullOfOrNull { twm.getToolWindow(it) }?.takeIf { it.isAvailable && it.isVisible }
+        if (chat != null) chat.activate(null, true) else twm.activateEditorComponent()
+    }
+
     override fun dispose() {
-        hub.detach(this)
+        session.detach(this)
     }
 
     companion object {
         val KEY: Key<BtwPanel> = Key.create("contingentWatcher.btw")
 
-        /** Asks a side question: answered right away, independent of any chat. */
+        /** Tool window ids of the GitHub Copilot plugin's chat (they changed between versions). */
+        private val COPILOT_CHAT_IDS = listOf("GitHub Copilot Chat", "Copilot Chat", "GitHub Copilot")
+
+        /** Asks a side question in the btw window of the project. Call on the EDT. */
         fun ask(project: Project?, question: String, editor: EditorSnapshot?) {
+            project ?: return
             val snapshot = editor ?: BtwRunner.editorSnapshot(project)
-            val card = BtwHub.instance.startCard(question)
-            BtwRunner.run(project, card, question, snapshot)
+            BtwSession.getInstance(project).ask(question, snapshot, BtwRunner.editorFile(project))
         }
 
         /** UI strings for the webview (keys are referenced by web/btw.js). */
         fun strings(): Map<String, String> = mapOf(
-            "headerHint" to L10n.t("Side questions"),
-            "placeholder" to L10n.t("Ask a side question… (works while the agent is busy)"),
+            "close" to L10n.t("Close (Esc)"),
+            "noSession" to L10n.t("No active chat session found"),
+            "chooseModel" to L10n.t("Choose model"),
+            "modelTitle" to L10n.t("Model for this side question. Click to change."),
+            "placeholder" to L10n.t("Ask a side question about this session…"),
             "inputLabel" to L10n.t("Side question"),
-            "hint" to L10n.t("Enter to send · Shift+Enter for a new line"),
+            "hint" to L10n.t("Enter to send · Shift+Enter for a new line · Esc to close"),
             "send" to L10n.t("Send"),
-            "clear" to L10n.t("Clear"),
-            "clearTitle" to L10n.t("Remove all side questions"),
             "stop" to L10n.t("Stop"),
             "copy" to L10n.t("Copy"),
             "copyAnswer" to L10n.t("Copy answer"),
             "copyCode" to L10n.t("Copy code"),
             "copied" to L10n.t("Copied"),
-            "openSettings" to L10n.t("Open settings"),
-            "context" to L10n.t("Context: {0}"),
-            "notMixed" to L10n.t("not mixed into your main task"),
-            "thinking" to L10n.t("Thinking"),
+            "thinking" to L10n.t("Reading the session…"),
             "stopped" to L10n.t("Stopped."),
+            "context" to L10n.t("Context: {0}"),
             "answerReady" to L10n.t("Answer ready"),
-            "question" to L10n.t("Question"),
-            "emptyTitle" to L10n.t("Type your side question here. It works while Copilot's agent is busy."),
-            "emptyBody" to L10n.t("Answered with the context of your editor (and your chat, if available), without being mixed into your main task."),
+            "emptyTitle" to L10n.t("Ask anything about the current session."),
+            "emptyBody" to L10n.t("Answered right away from the chat, the agent's changes and your editor. The agent keeps working, and nothing is added to the chat."),
         )
     }
 }
@@ -151,12 +179,12 @@ class BtwToolWindowFactory : ToolWindowFactory, DumbAware {
             return
         }
         val content = factory.createContent(null, "", false)
-        val panel = BtwPanel(project, content)
+        val panel = BtwPanel(project, toolWindow, content)
         content.component = panel.component
+        content.preferredFocusableComponent = panel.component
         content.putUserData(BtwPanel.KEY, panel)
         content.isCloseable = false
         toolWindow.contentManager.addContent(content)
-        Ui.applyBtwOpenIn(toolWindow)
     }
 
     companion object {

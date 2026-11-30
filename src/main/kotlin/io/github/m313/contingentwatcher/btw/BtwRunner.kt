@@ -5,23 +5,33 @@ import com.intellij.codeInsight.daemon.impl.HighlightInfo
 import com.intellij.lang.LanguageUtil
 import com.intellij.lang.annotation.HighlightSeverity
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.ex.IdeDocumentHistory
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.guessProjectDir
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtilCore
+import com.intellij.openapi.vfs.VirtualFile
 import io.github.m313.contingentwatcher.l10n.L10n
 import io.github.m313.contingentwatcher.services.ContingentLog
 import io.github.m313.contingentwatcher.services.ContingentSettings
 import io.github.m313.contingentwatcher.services.ContingentStore
 import io.github.m313.contingentwatcher.services.CopilotTokens
 import java.io.File
+import java.net.URI
 
 /**
- * Answers one btw side question into a card of the btw window: gathers the
- * context (editor, problems, best-effort chat snapshot), picks the model and
- * streams the answer.
+ * Gathers the context for a btw side question, all read-only and local
+ * (mirrors src/btw/context.ts and model.ts of the VS Code extension):
+ * - the working Copilot chat session (newest local session file with real
+ *   turns): recent turns incl. agent actions, title, model, edited files;
+ * - uncommitted git changes (IDE Git integration, see [BtwGitSource]);
+ * - contents of the files touched most recently (by the agent, else in the IDE);
+ * - the selected editor (selection or lines around the caret) and its problems.
+ * Never throws; missing parts are left out. Logs contain no content.
  */
 object BtwRunner {
     private const val CURSOR_RADIUS = 30
@@ -31,20 +41,31 @@ object BtwRunner {
     private const val MAX_SESSION_BYTES = 64L * 1024 * 1024
     private const val MAX_SESSION_AGE_MS = 24L * 60 * 60 * 1000
     private const val SESSION_CANDIDATES = 8
-    private val SKIP = ChatSessionParse.Options(skipAgentIds = listOf("contingentWatcher.btw"), skipPrefixes = listOf("@btw"))
+    private const val TOUCHED_FILES = 3
+    private const val FILE_LINES = 150
+    private const val MAX_FILE_CHARS = 7000
+    private const val MAX_FILE_BYTES = 2L * 1024 * 1024
+
+    /** Side-question turns are not part of the main conversation. */
+    private val SKIP = ChatSessionParse.Options(
+        skipAgentIds = listOf("contingentWatcher.btw"),
+        skipPrefixes = listOf("/btw", "@btw"),
+        maxTurns = 8,
+        maxChars = 16000,
+        maxCharsPerMessage = 5000,
+    )
     private val IGNORED_FILES = setOf("apps.json", "hosts.json", "versions.json", "settings.json")
 
     private val log get() = ContingentLog.instance
 
-    fun contextLabels() = ContextLabels(
-        chatOne = L10n.t("chat (1 turn)"),
-        chatMany = L10n.t("chat ({0} turns)", "{0}"),
-        selection = L10n.t("editor selection in {0}", "{0}"),
-        cursor = L10n.t("editor around line {0} in {1}", "{0}", "{1}"),
-        problemOne = L10n.t("1 problem"),
-        problemMany = L10n.t("{0} problems", "{0}"),
-        referenceOne = L10n.t("1 reference"),
-        referenceMany = L10n.t("{0} references", "{0}"),
+    fun summaryLabels() = SummaryLabels(
+        sessionOne = L10n.t("session (1 turn)"),
+        sessionMany = L10n.t("session ({0} turns)", "{0}"),
+        diffOne = L10n.t("diff (1 file)"),
+        diffMany = L10n.t("diff ({0} files)", "{0}"),
+        fileOne = L10n.t("1 file"),
+        fileMany = L10n.t("{0} files", "{0}"),
+        editor = L10n.t("editor"),
         none = L10n.t("none"),
     )
 
@@ -116,6 +137,10 @@ object BtwRunner {
         }
     }
 
+    /** The file of the selected editor (git repository hint). Call on the EDT. */
+    fun editorFile(project: Project?): VirtualFile? =
+        project?.let { FileEditorManager.getInstance(it).selectedTextEditor }?.let { FileDocumentManager.getInstance().getFile(it.document) }
+
     /** Markdown fence language from the file extension (CLion reports C/C++ as "ObjectiveC"). */
     private fun languageId(ext: String?): String? = when (ext?.lowercase()) {
         "c", "h" -> "c"
@@ -139,12 +164,15 @@ object BtwRunner {
         else -> null
     }
 
-    // ------------------------------------------------------------------ chat
+    // ------------------------------------------------------------------ chat session
 
     /** Folders searched for local chat session files (JSON / JSONL). */
     private fun sessionDirs(): List<File> {
         val out = ArrayList<File>()
-        ContingentSettings.instance.state.btwChatSessionDir.trim().takeIf { it.isNotEmpty() }?.let { out.add(File(it)) }
+        try {
+            ContingentSettings.instance.state.btwChatSessionDir.trim().takeIf { it.isNotEmpty() }?.let { out.add(File(it)) }
+        } catch (_: Throwable) {
+        }
         out.add(CopilotTokens.configDir())
         return out.filter { it.isDirectory }
     }
@@ -160,17 +188,18 @@ object BtwRunner {
         return out.sortedByDescending { it.lastModified() }
     }
 
-    /** The most recently modified session with turns besides side questions, and the chat's model. */
-    private fun readLatestChat(wantTurns: Boolean): Pair<ChatSnapshot?, String?> {
+    class FoundSession(val file: File, val info: ChatSessionParse.Info)
+
+    /** The working session: the most recently modified session file with turns besides side questions. */
+    fun findWorkingSession(): FoundSession? {
         val files = sessionDirs().flatMap { listSessionFiles(it) }.sortedByDescending { it.lastModified() }
         if (files.isEmpty()) {
             log.info("btw: no local chat sessions found")
-            return null to null
+            return null
         }
-        var fallbackModel: String? = null
         for (f in files.take(SESSION_CANDIDATES)) {
             if (f.length() > MAX_SESSION_BYTES) {
-                log.info("btw: chat session ${f.name} is too large, skipped")
+                log.info("btw: chat session ${f.name} is too large (${f.length() / 1048576} MB), skipped")
                 continue
             }
             val text = try {
@@ -179,154 +208,219 @@ object BtwRunner {
                 continue
             }
             val info = ChatSessionParse.parseInfo(text, SKIP)
-            if (fallbackModel == null) fallbackModel = info?.modelId
-            if (!ChatSessionParse.isWorkingSession(info)) continue
-            val snap = info!!.snapshot!!
-            log.info("btw: chat session ${f.name}: ${snap.turns.size} of ${snap.totalTurns} turns" + (info.modelId?.let { ", model $it" } ?: "") + if (wantTurns) "" else " (content not used)")
-            val age = maxOf(0.0, (System.currentTimeMillis() - f.lastModified()) / 60000.0)
-            return (if (wantTurns) snap.copy(ageMinutes = age) else null) to (info.modelId ?: fallbackModel)
+            if (info != null && ChatSessionParse.isWorkingSession(info)) {
+                log.info(
+                    "btw: working chat session ${f.name}: ${info.snapshot?.turns?.size} of ${info.snapshot?.totalTurns} turns, " +
+                        "${info.touchedFiles.size} touched files" + (info.modelId?.let { ", model $it" } ?: ""),
+                )
+                return FoundSession(f, info)
+            }
         }
         log.info("btw: no working chat session found")
-        return null to fallbackModel
+        return null
     }
 
-    fun gatherContext(editor: EditorSnapshot?, references: List<String>?): BtwContext {
-        val includeChat = ContingentSettings.instance.state.btwIncludeChat
-        val ctx = BtwContext(editor = editor, references = references?.takeIf { it.isNotEmpty() })
+    data class SessionHeader(val title: String? = null, val modelId: String? = null)
+
+    /** Title and model of the working session (for the window header). Call off the EDT. */
+    fun readSessionHeader(): SessionHeader = try {
+        findWorkingSession()?.let { SessionHeader(it.info.title, it.info.modelId) } ?: SessionHeader()
+    } catch (_: Throwable) {
+        SessionHeader()
+    }
+
+    class Gathered(val ctx: BtwContext, val modelId: String?)
+
+    /** Collects the context. `editor` is taken on the EDT beforehand. Call off the EDT. */
+    fun gatherContext(project: Project?, editor: EditorSnapshot?, editorFile: VirtualFile?): Gathered {
+        val includeChat = try {
+            ContingentSettings.instance.state.btwIncludeChat
+        } catch (_: Throwable) {
+            true
+        }
+        var session: SessionContext? = null
+        var modelId: String? = null
+        var touched: List<String> = emptyList()
         try {
-            val (chat, model) = readLatestChat(includeChat)
-            ctx.chatModelId = model
-            if (includeChat) ctx.chat = chat
+            findWorkingSession()?.let { found ->
+                modelId = found.info.modelId
+                touched = found.info.touchedFiles
+                val snap = found.info.snapshot
+                if (includeChat && snap != null) {
+                    session = SessionContext(
+                        title = found.info.title,
+                        modelId = modelId,
+                        turns = snap.turns,
+                        totalTurns = snap.totalTurns,
+                        ageMinutes = maxOf(0.0, (System.currentTimeMillis() - found.file.lastModified()) / 60000.0),
+                    )
+                }
+            }
         } catch (e: Throwable) {
             log.info("btw: chat session unavailable (${e.message})")
         }
-        if (!includeChat) log.info("btw: chat content not used (setting \"Include current chat in btw\" is off)")
-        return ctx
+        if (!includeChat) {
+            log.info("btw: chat content not used (setting \"Include current chat in btw\" is off)")
+            touched = emptyList()
+        }
+        val touchedPaths = touched.mapNotNull { toPath(it) }.toMutableList()
+        // The agent's edits are not readable from this Copilot version: use the files changed in the IDE recently.
+        if (touchedPaths.isEmpty() && project != null) touchedPaths += recentlyChangedFiles(project)
+
+        var git: GitContext? = null
+        if (project != null) {
+            try {
+                val hint = editorFile ?: touchedPaths.firstOrNull()?.let { LocalFileSystem.getInstance().findFileByPath(it) }
+                git = BtwGitSource.gitContext(project, hint, touchedPaths) { log.info(it) }
+            } catch (e: Throwable) {
+                log.info("btw: git changes unavailable (${e.message})")
+            }
+        }
+        val files = try {
+            touchedFileContents(project, touchedPaths, git)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val ctx = BtwContext(session = session, git = git, files = files, editor = editor)
+        log.info(
+            "btw: context: ${session?.turns?.size ?: 0} turns, ${git?.changes?.size ?: 0} changed files, " +
+                "${files.size} touched files, editor ${editor?.kind ?: "none"}",
+        )
+        return Gathered(ctx, modelId)
+    }
+
+    /** Files edited in the IDE recently, newest first (absolute paths). */
+    private fun recentlyChangedFiles(project: Project): List<String> = try {
+        ApplicationManager.getApplication().runReadAction<List<String>> {
+            IdeDocumentHistory.getInstance(project).changedFiles.asReversed().filter { it.isInLocalFileSystem }.map { it.path }.take(10)
+        }
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    /** An absolute local path for a URI string or path, else null. */
+    private fun toPath(ref: String): String? = try {
+        when {
+            ref.startsWith("file:", ignoreCase = true) -> File(URI(ref)).path
+            Regex("^[a-z][\\w+.-]*://", RegexOption.IGNORE_CASE).containsMatchIn(ref) -> null
+            else -> ref
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun relativePath(project: Project?, path: String): String {
+        val base = project?.basePath?.let { File(it).absoluteFile.normalize() } ?: return File(path).name
+        val abs = File(path).absoluteFile.normalize()
+        return if (abs.path.startsWith(base.path + File.separator)) abs.relativeTo(base).invariantSeparatorsPath else abs.path
+    }
+
+    private fun touchedFileContents(project: Project?, touched: List<String>, git: GitContext?): List<FileContent> {
+        val out = ArrayList<FileContent>()
+        for (p in touched) {
+            if (out.size >= TOUCHED_FILES) break
+            val f = File(p)
+            if (!f.isFile || f.length() > MAX_FILE_BYTES) continue
+            val text = try {
+                f.readText()
+            } catch (_: Exception) {
+                continue // deleted or not accessible
+            }
+            if (text.contains('\u0000')) continue // binary
+            val path = relativePath(project, p)
+            if (out.any { it.path == path }) continue
+            val lines = text.split(Regex("\r?\n"))
+            // Around the first changed hunk if the file has a diff, else from the top.
+            val hunk = git?.diffs?.firstOrNull { it.path == path }?.diff?.let { BtwPrompt.hunkStart(it) }
+            val start = if (hunk != null) maxOf(1, hunk - 20) else 1
+            var body = lines.drop(start - 1).take(FILE_LINES).joinToString("\n") { if (it.length > MAX_LINE_CHARS) it.take(MAX_LINE_CHARS) + " …" else it }
+            if (body.length > MAX_FILE_CHARS) body = body.take(MAX_FILE_CHARS) + "\n… [shortened]"
+            out.add(FileContent(path, languageId(f.extension) ?: f.extension.lowercase(), start, body))
+        }
+        return out
     }
 
     // ------------------------------------------------------------------ model
 
-    private sealed class Pick {
-        data class Ok(val model: CopilotModel, val source: String) : Pick()
-        data class NoIncluded(val families: List<String>) : Pick()
-        object NotChosen : Pick()
+    /** "session": the working session's model; "chosen": picked in the window or chosen once before. */
+    data class ModelPick(val model: CopilotModel, val source: String)
+
+    fun sourceLabel(source: String): String =
+        if (source == "session") L10n.t("Same model as your session") else L10n.t("Chosen by you")
+
+    private fun noModelsMessage() =
+        L10n.t("No Copilot chat models are available. Check that GitHub Copilot is installed and you are signed in.")
+
+    /** Without asking: the override, the session's model or the remembered one. Call off the EDT. */
+    fun findModel(sessionModelId: String?, overrideId: String?): ModelPick? {
+        val models = try {
+            CopilotApi.models()
+        } catch (_: Throwable) {
+            return null
+        }
+        overrideId?.let { id -> models.firstOrNull { it.id == id }?.let { return ModelPick(it, "chosen") } }
+        ModelMatch.match(models, sessionModelId)?.let { return ModelPick(it, "session") }
+        val rem = ContingentStore.instance.btwChosenModel ?: return null
+        return (ModelMatch.match(models, rem.first) ?: ModelMatch.match(models, rem.second))?.let { ModelPick(it, "chosen") }
     }
 
-    fun modelSourceLabel(source: String): String = when (source) {
-        "chat" -> L10n.t("same model as your chat")
-        "included" -> L10n.t("included model · no premium requests")
-        else -> L10n.t("chosen by you")
+    sealed class Resolved {
+        data class Ok(val pick: ModelPick) : Resolved()
+        object NotChosen : Resolved()
+        data class Error(val message: String) : Resolved()
     }
 
-    private fun pickModel(project: Project?, chatModelId: String?): Pick {
-        val models = CopilotApi.models()
-        if (models.isEmpty()) {
-            throw CopilotApi.ApiException(L10n.t("No Copilot chat models are available. Check that GitHub Copilot is installed and you are signed in."))
+    /** Like [findModel], but asks once (dialog) if nothing fits. Call off the EDT. */
+    fun resolveModel(project: Project?, sessionModelId: String?, overrideId: String?): Resolved {
+        val models = try {
+            CopilotApi.models()
+        } catch (e: Throwable) {
+            return Resolved.Error(e.message ?: e.javaClass.simpleName)
         }
-        if (ModelMatch.btwModeOf(ContingentSettings.instance.state.btwModel) == "included") {
-            val m = ModelMatch.chooseModel(models, ContingentSettings.instance.preferredModels)
-            return if (m != null) Pick.Ok(m, "included") else Pick.NoIncluded(ModelMatch.availableFamilies(models))
-        }
-        ModelMatch.match(models, chatModelId)?.let { return Pick.Ok(it, "chat") }
-        log.info(if (chatModelId != null) "btw: chat model $chatModelId is not available here" else "btw: chat model not detected")
-        ContingentStore.instance.btwChosenModel?.let { rem ->
-            (ModelMatch.match(models, rem.first) ?: ModelMatch.match(models, rem.second))?.let { return Pick.Ok(it, "chosen") }
-            log.info("btw: previously chosen model ${rem.second} is not available")
-        }
-        val picked = chooseModel(project, models) ?: return Pick.NotChosen
-        return Pick.Ok(picked, "chosen")
+        if (models.isEmpty()) return Resolved.Error(noModelsMessage())
+        findModel(sessionModelId, overrideId)?.let { return Resolved.Ok(it) }
+        log.info(if (sessionModelId != null) "btw: session model $sessionModelId is not available here" else "btw: session model not detected")
+        val picked = chooseModel(project, models, overrideId) ?: return Resolved.NotChosen
+        return Resolved.Ok(ModelPick(picked, "chosen"))
     }
 
     private val chooseLock = Any()
 
-    /** Asks once which model btw should use and remembers it. Safe to call from any thread. */
-    fun chooseModel(project: Project?, available: List<CopilotModel>? = null): CopilotModel? = synchronized(chooseLock) {
+    /** Lets the user choose the model for btw and remembers it. Safe to call from any thread (not inside a read action). */
+    fun chooseModel(project: Project?, available: List<CopilotModel>? = null, currentId: String? = null): CopilotModel? = synchronized(chooseLock) {
         val models = (available ?: CopilotApi.models()).sortedBy { (it.name ?: it.id).lowercase() }
-        if (models.isEmpty()) return null
-        val current = ContingentStore.instance.btwChosenModel
+        if (models.isEmpty()) throw CopilotApi.ApiException(noModelsMessage())
+        val current = currentId ?: ContingentStore.instance.btwChosenModel?.first
         val labels = models.map { m ->
             val mult = m.multiplier?.let { if (it == 0.0) " · 0×" else " · ${io.github.m313.contingentwatcher.services.Format.fmt(it)}×" } ?: ""
-            (m.name ?: m.id) + mult + if (current?.first == m.id) " (${L10n.t("current choice")})" else ""
-        }.toTypedArray()
+            (m.name ?: m.id) + mult + if (current == m.id) " (${L10n.t("current")})" else ""
+        }
         var index = -1
         // any(): also works while a modal dialog (e.g. the settings) is open.
         ApplicationManager.getApplication().invokeAndWait({
             val dialog = io.github.m313.contingentwatcher.ui.ChooseDialog(
                 project,
-                L10n.t("Model for btw side questions"),
-                L10n.t("Used when your chat's model can't be detected. Premium models use premium requests."),
-                labels.toList(),
-                maxOf(0, models.indexOfFirst { it.id == current?.first }),
+                L10n.t("Model for btw"),
+                L10n.t("Used for side questions; premium models use your allowance."),
+                labels,
+                maxOf(0, models.indexOfFirst { it.id == current }),
             )
             if (dialog.showAndGet()) index = dialog.selectedIndex
-        }, com.intellij.openapi.application.ModalityState.any())
+        }, ModalityState.any())
         if (index < 0) return null
         val m = models[index]
         ContingentStore.instance.btwChosenModel = Triple(m.id, m.family, m.name)
         return m
     }
 
-    private fun noModelMarkdown(families: List<String>): String = listOf(
-        L10n.t("None of your preferred included models is available, so I did not answer, to avoid using a premium request by accident."),
-        L10n.t("Available model families: {0}", if (families.isEmpty()) "–" else families.joinToString(", ") { "`$it`" }),
-        L10n.t("Set your preferred families in the settings (Copilot Contingent › btw › Free models)."),
-    ).joinToString("\n\n")
-
-    // ------------------------------------------------------------------ run
-
-    /** Runs on a pooled thread. Never throws. */
-    fun run(project: Project?, card: BtwCardHandle, question: String, editor: EditorSnapshot?, references: List<String>? = null) {
-        ApplicationManager.getApplication().executeOnPooledThread {
-            try {
-                val ctx = gatherContext(editor, references)
-                val contextLabel = BtwPrompt.describeContext(ctx, contextLabels())
-                card.update { context = contextLabel }
-                if (card.cancel.isCancelled) {
-                    card.finish("cancelled")
-                    return@executeOnPooledThread
-                }
-                val pick = pickModel(project, ctx.chatModelId)
-                val (model, source) = when (pick) {
-                    is Pick.Ok -> pick.model to pick.source
-                    is Pick.NoIncluded -> {
-                        log.info("btw: no preferred included model available (have: ${pick.families.joinToString(", ").ifEmpty { "–" }})")
-                        card.update { fix = "openSettings" }
-                        card.setAnswer(noModelMarkdown(pick.families))
-                        card.finish("noModel")
-                        return@executeOnPooledThread
-                    }
-                    Pick.NotChosen -> {
-                        card.finish("error", L10n.t("No model chosen, so btw did not answer. Choose a model and try again."))
-                        return@executeOnPooledThread
-                    }
-                }
-                if (card.cancel.isCancelled) {
-                    card.finish("cancelled")
-                    return@executeOnPooledThread
-                }
-                card.update {
-                    this.model = model.name ?: model.id
-                    modelNote = modelSourceLabel(source)
-                    status = "streaming"
-                }
-                log.info("btw: asking ${model.name ?: model.id} (${model.family}, $source) · context: $contextLabel")
-                CopilotApi.stream(
-                    model,
-                    listOf(BtwPrompt.buildInstructionMessage(ctx), BtwPrompt.buildQuestionMessage(question)),
-                    onText = { card.append(it) },
-                    isCancelled = { card.cancel.isCancelled },
-                    register = { abort -> card.cancel.onCancel(abort) },
-                )
-                card.finish(if (card.cancel.isCancelled) "cancelled" else "done")
-            } catch (e: Throwable) {
-                if (card.cancel.isCancelled) {
-                    card.finish("cancelled")
-                } else {
-                    val message = e.message ?: e.javaClass.simpleName
-                    log.warn("btw: $message")
-                    card.finish("error", message)
-                }
-            }
-        }
+    /** Streams the answer. Throws on errors (with a user-facing message). */
+    fun stream(model: CopilotModel, prompt: BtwPromptMessages, onText: (String) -> Unit, cancel: BtwCancel) {
+        CopilotApi.stream(
+            model,
+            listOf(prompt.context, prompt.question),
+            onText = onText,
+            isCancelled = { cancel.isCancelled },
+            register = { abort -> cancel.onCancel(abort) },
+        )
     }
 }

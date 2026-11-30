@@ -6,12 +6,10 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowManager
-import com.intellij.openapi.wm.ToolWindowType
 import com.intellij.testFramework.LightVirtualFile
 import io.github.m313.contingentwatcher.l10n.L10n
 import io.github.m313.contingentwatcher.services.ActivityTracker
 import io.github.m313.contingentwatcher.services.ContingentLog
-import io.github.m313.contingentwatcher.services.ContingentSettings
 
 /** Opening the plugin's windows and dialogs. Call on the EDT. */
 object Ui {
@@ -27,7 +25,7 @@ object Ui {
         }
     }
 
-    /** Shows the btw window; with `focusInput` its input gets the focus (optionally prefilled). */
+    /** Shows the btw window beside the editor; with `focusInput` its input gets the focus (optionally prefilled). */
     fun openBtw(project: Project?, focusInput: Boolean, prefill: String? = null) {
         val p = projectOr(project) ?: return
         val tw = ToolWindowManager.getInstance(p).getToolWindow(BtwToolWindowFactory.ID) ?: return
@@ -35,16 +33,13 @@ object Ui {
         if (focusInput) tw.activate(after) else tw.show(after)
     }
 
-    /** "side" docks the btw window beside the editor, "window" gives it its own window. */
-    fun applyBtwOpenIn(toolWindow: ToolWindow? = null) {
-        val type = if (ContingentSettings.instance.state.btwOpenIn == "window") ToolWindowType.WINDOWED else ToolWindowType.DOCKED
-        val windows = if (toolWindow != null) {
-            listOf(toolWindow)
-        } else {
-            ProjectManager.getInstance().openProjects.mapNotNull { ToolWindowManager.getInstance(it).getToolWindow(BtwToolWindowFactory.ID) }
-        }
-        windows.forEach { if (it.type != type) it.setType(type, null) }
-    }
+    /**
+     * Formerly placed the btw window per the removed "Open btw in" setting. The
+     * window now always opens beside the editor (as a docked tool window that the
+     * user may still move); kept so older callers compile.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun applyBtwOpenIn(toolWindow: ToolWindow? = null) {}
 
     fun openSettings(project: Project?) {
         ShowSettingsUtil.getInstance().showSettingsDialog(projectOr(project), ContingentConfigurable::class.java)
