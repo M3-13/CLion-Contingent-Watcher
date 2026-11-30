@@ -11,13 +11,22 @@ import java.time.Instant
 import java.time.format.DateTimeFormatter
 
 object Format {
-    fun fmt(n: Double): String {
+    fun fmt(n: Double): String = fmt(n, L10n.locale)
+
+    /**
+     * Locale-aware number like the dashboard: grouping, no decimals from 100 on
+     * or for whole numbers, else at most one decimal without a trailing ".0"
+     * (e.g. 47.99999 → "48", German "1.300" and "2,5").
+     */
+    fun fmt(n: Double, locale: java.util.Locale): String {
         if (!n.isFinite()) return "∞"
-        return if (n >= 100 || n == Math.floor(n)) {
-            NumberFormat.getIntegerInstance(L10n.locale).format(Math.round(n))
-        } else {
-            String.format(L10n.locale, "%.1f", n)
-        }
+        val digits = if (n >= 100 || n == Math.floor(n)) 0 else 1
+        val f = NumberFormat.getNumberInstance(locale)
+        f.minimumFractionDigits = 0
+        f.maximumFractionDigits = digits
+        f.roundingMode = java.math.RoundingMode.HALF_UP
+        f.isGroupingUsed = true
+        return f.format(if (digits == 0) Math.round(n).toDouble() else n)
     }
 
     fun unitLabel(snap: QuotaSnapshot): String = if (snap.unit == QuotaUnit.CREDITS) L10n.t("credits") else L10n.t("requests")
@@ -32,7 +41,8 @@ object Format {
 
     fun fmtTime(ms: Long): String = DateTimeFormatter.ofPattern("HH:mm", L10n.locale).format(Instant.ofEpochMilli(ms).atZone(Time.zone))
 
-    fun monthLabel(ms: Long): String = DateTimeFormatter.ofPattern("LLLL yyyy", L10n.locale).format(Instant.ofEpochMilli(ms).atZone(Time.zone))
+    fun monthLabel(ms: Long, zone: java.time.ZoneId = Time.zone): String =
+        DateTimeFormatter.ofPattern("LLLL yyyy", L10n.locale).format(Instant.ofEpochMilli(ms).atZone(zone))
 
     /** Text-based progress bar. */
     fun bar(fraction: Double, width: Int = 20): String {

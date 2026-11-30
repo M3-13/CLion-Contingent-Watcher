@@ -1,12 +1,12 @@
 package io.github.m313.contingentwatcher.core
 
 import io.github.m313.contingentwatcher.core.Time.DAY
-import java.time.DayOfWeek
 
 data class DailyUsage(
     val date: String,
     val used: Double,
-    val weekend: Boolean,
+    /** Not one of the configured work days (local weekday). */
+    val offDay: Boolean,
     /** Before the first recorded data point (spread linearly). */
     val estimated: Boolean,
     /** Allowance was already empty at the start of that day. */
@@ -90,13 +90,15 @@ object MetricsCalc {
         val start = curve.start
         val resetMs = Time.parse(snap.resetDate) ?: now
 
-        val totalDays = maxOf(ForecastCalc.budgetDays(start, resetMs, opts.countWeekends), 1e-6)
-        val elapsedDays = ForecastCalc.budgetDays(start, minOf(now, resetMs), opts.countWeekends)
+        val totalDays = maxOf(ForecastCalc.budgetDays(start, resetMs, opts.workDays), 1e-6)
+        val elapsedDays = ForecastCalc.budgetDays(start, minOf(now, resetMs), opts.workDays)
         val planPerDay = snap.entitlement / totalDays
+        // Averages are day-granular like the pace: today counts as a full budget day.
+        val paceElapsed = ForecastCalc.paceDays(start, resetMs, now, opts.workDays)
 
         val today = maxOf(0.0, snap.used - curve.at(maxOf(start, Time.localDayStart(now))))
         val last7Days = maxOf(0.0, snap.used - curve.at(maxOf(start, now - 7 * DAY)))
-        val cycleAverage = snap.used / maxOf(1.0, elapsedDays)
+        val cycleAverage = snap.used / maxOf(1.0, paceElapsed)
 
         val expected = snap.entitlement * minOf(1.0, elapsedDays / totalDays)
         val buffer = expected - snap.used
@@ -108,12 +110,12 @@ object MetricsCalc {
             val next = Time.nextLocalDay(d)
             val from = maxOf(d, start)
             val to = minOf(next, now)
-            val wd = Time.local(d).dayOfWeek
+            val wd = ForecastCalc.localWeekday(d)
             daily.add(
                 DailyUsage(
                     date = Time.localIsoDate(d),
                     used = maxOf(0.0, curve.at(to) - curve.at(from)),
-                    weekend = wd == DayOfWeek.SATURDAY || wd == DayOfWeek.SUNDAY,
+                    offDay = opts.workDays.isNotEmpty() && wd !in opts.workDays,
                     estimated = to <= curve.firstReal,
                     // Nothing left to spend from the start of this day on.
                     exhausted = snap.entitlement > 0 && curve.at(from) >= snap.entitlement - 1e-6,
@@ -123,13 +125,13 @@ object MetricsCalc {
         }
 
         // Consecutive finished days (newest first) within the plan, skipping
-        // weekends when they don't count. Estimated days end the streak.
+        // days off without usage. Estimated days end the streak.
         var streakDays = 0
         for (i in daily.size - 2 downTo 0) {
             val day = daily[i]
             // An empty allowance isn't "staying within budget": it ends the streak.
             if (day.estimated || day.exhausted) break
-            if (!opts.countWeekends && day.weekend && day.used == 0.0) continue
+            if (day.offDay && day.used == 0.0) continue
             if (day.used > planPerDay + 1e-9) break
             streakDays++
         }
@@ -139,14 +141,14 @@ object MetricsCalc {
             var exhaustedOn: Long? = null
             val rate: Double? = when {
                 // Paid overage: real usage keeps counting beyond the allowance.
-                snap.overageCount > 0 -> if (elapsedDays >= 1) (snap.used + snap.overageCount) / elapsedDays else null
+                snap.overageCount > 0 -> if (paceElapsed >= 1 - 1e-9) (snap.used + snap.overageCount) / paceElapsed else null
                 snap.remaining <= 0 -> {
                     // Capped at the allowance: use the pace until it ran out.
                     exhaustedOn = timeReaching(curve, start, now, snap.entitlement - 1e-6)
-                    val days = exhaustedOn?.let { ForecastCalc.budgetDays(start, it, opts.countWeekends) } ?: 0.0
+                    val days = exhaustedOn?.let { ForecastCalc.budgetDays(start, it, opts.workDays) } ?: 0.0
                     if (days >= 0.5) snap.entitlement / days else null
                 }
-                else -> if (elapsedDays >= 1) snap.used / elapsedDays else null
+                else -> if (paceElapsed >= 1 - 1e-9) snap.used / paceElapsed else null
             }
             if (rate == null) return null
             val estimate = maxOf(snap.used, rate * totalDays)

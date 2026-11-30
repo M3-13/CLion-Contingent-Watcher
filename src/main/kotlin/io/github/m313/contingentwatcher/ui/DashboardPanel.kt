@@ -87,12 +87,13 @@ class DashboardPanel(private val project: Project, parent: Disposable) : Disposa
 
         private val COMMANDS = setOf(
             "refresh", "signIn", "showLog", "openSettings", "openBilling", "manageCopilot", "openChat", "snooze", "unsnooze",
-            "openWalkthrough", "configureBillingToken", "clearBillingToken", "clearActivity", "btw", "snoozeCompletions",
+            "openWalkthrough", "configureBillingToken", "clearBillingToken", "clearActivity", "startTask", "finishTask", "btw",
+            "snoozeCompletions",
         )
         private val SETTINGS = setOf(
-            "display", "countWeekends", "reserve", "thresholds", "warningsEnabled", "paceWarning", "tipsEnabled", "authProvider",
+            "display", "workDays", "ticketUrl", "reserve", "thresholds", "warningsEnabled", "paceWarning", "tipsEnabled", "authProvider",
             "copilotCompletions", "copilotNextEdit", "accent", "statusBarIcon", "statusBarColor", "surplusHint", "activityTracking",
-            "refreshIntervalMinutes", "alignment", "apiUrl", "preferredModels", "btwModel", "btwOpenIn", "btwIncludeChat",
+            "refreshIntervalMinutes", "alignment", "apiUrl", "btwIncludeChat",
             "copilotEagerness", "copilotLanguage", "unit",
         )
     }

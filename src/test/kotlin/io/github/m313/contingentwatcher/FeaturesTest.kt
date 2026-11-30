@@ -3,6 +3,7 @@ package io.github.m313.contingentwatcher
 import io.github.m313.contingentwatcher.core.ActivityBook
 import io.github.m313.contingentwatcher.core.ActivityKey
 import io.github.m313.contingentwatcher.core.Appearance
+import io.github.m313.contingentwatcher.core.CommitInfo
 import io.github.m313.contingentwatcher.core.Cycles
 import io.github.m313.contingentwatcher.core.ForecastCalc
 import io.github.m313.contingentwatcher.core.ForecastOptions
@@ -14,13 +15,12 @@ import io.github.m313.contingentwatcher.core.TIPS
 import io.github.m313.contingentwatcher.core.Tips
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class FeaturesTest {
-    private val opts = ForecastOptions(true, 0.0)
+class FeaturesTest : UtcZoneTest() {
+    private val opts = ForecastOptions(ALL_DAYS, 0.0)
 
     @Test fun surplusShownInLastWeek() {
         val now = dateUtc(2026, 10, 27)
@@ -55,29 +55,28 @@ class FeaturesTest {
         assertEquals(151.0, list[0].used, 0.0)
     }
 
-    @Test fun activityBranchesAndDays() {
+    @Test fun activityTimeAccumulatesUntilACommitClosesTheUnit() {
         val t0 = dateLocal(2026, 10, 20, 10)
-        var items = ActivityBook.addActiveTime(emptyList(), ActivityKey("app", "feature/login"), t0, 30_000, "Add login form")
-        items = ActivityBook.addActiveTime(items, ActivityKey("app", "feature/login"), t0 + DAY, 30_000)
-        assertEquals(1, items.size)
-        assertEquals(60_000L, items[0].activeMs)
-        assertEquals("Add login form", items[0].detail)
-        items = ActivityBook.addActiveTime(items, ActivityKey("app", "main"), t0, 30_000)
-        items = ActivityBook.addActiveTime(items, ActivityKey("app", "main"), t0 + DAY, 30_000)
-        assertEquals(2, items.count { it.branch == "main" })
-        assertNotEquals(ActivityBook.itemId(ActivityKey("app", "main"), t0), ActivityBook.itemId(ActivityKey("app", "main"), t0 + DAY))
+        val main = ActivityKey("app", "main")
+        var s = ActivityBook.addActiveTime(ActivityBook.emptyState(), main, t0, 30_000)
+        s = ActivityBook.addActiveTime(s, main, t0 + DAY, 30_000)
+        s = ActivityBook.addActiveTime(s, ActivityKey("app", "feature/login"), t0, 30_000)
+        assertEquals(2, s.open.size)
+        assertEquals(60_000L, s.open.first { it.branch == "main" }.activeMs)
+        s = ActivityBook.closeWithCommit(s, main, CommitInfo("b", "Add login form", listOf("a")), t0 + DAY)
+        assertEquals(1, s.units.size)
+        assertEquals(60_000L, s.units[0].activeMs)
+        assertEquals("feature branch unit stays open", 1, s.open.size)
+        assertTrue(ActivityBook.compileTicketPattern(null).containsMatchIn("PROJ-1"))
     }
 
-    @Test fun activityUsageAndActiveFlag() {
+    @Test fun activityUsageOnlyForPositiveAmounts() {
         val t0 = dateLocal(2026, 10, 20, 10)
         val key = ActivityKey("app", "feature/x")
-        var items = ActivityBook.addUsage(emptyList(), key, t0, 3.0)
-        items = ActivityBook.addUsage(items, key, t0, 0.0)
-        items = ActivityBook.addUsage(items, key, t0, -2.0)
-        assertEquals(3.0, items[0].used, 0.0)
-        assertTrue(ActivityBook.isActive(items[0], key, t0 + 60_000))
-        assertFalse(ActivityBook.isActive(items[0], key, t0 + 60 * 60_000))
-        assertFalse(ActivityBook.isActive(items[0], ActivityKey("app", "other"), t0))
+        var s = ActivityBook.addUsage(ActivityBook.emptyState(), key, t0, 3.0)
+        s = ActivityBook.addUsage(s, key, t0, 0.0)
+        s = ActivityBook.addUsage(s, key, t0, -2.0)
+        assertEquals(3.0, s.open[0].used, 0.0)
     }
 
     @Test fun appearance() {
@@ -121,5 +120,24 @@ class FeaturesTest {
         assertTrue((0 until 31).map { Tips.relevant(listOf("general"), it.toDouble())[0].id }.toSet().size > 1)
         assertTrue(Tips.pick(listOf("critical"), 2.0).id.isNotEmpty())
         assertTrue(Tips.pick(listOf("ahead"), -7.5).id.isNotEmpty())
+    }
+
+    @Test fun tipsAreUnitNeutral() {
+        // Tips are shown for both billing units, so none may name one ("spare credits").
+        val word = Regex("""\bcredits?\b""", RegexOption.IGNORE_CASE)
+        TIPS.forEach { assertFalse(it.id, word.containsMatchIn(it.text)) }
+        val de = json(FeaturesTest::class.java.getResourceAsStream("/l10n/bundle.l10n.de.json")!!.reader(Charsets.UTF_8).readText()).asJsonObject
+        val tip = TIPS.first { it.id == "surplusInstructions" }
+        assertTrue(tip.text.contains("spare allowance"))
+        // German translation exists for the new wording and is neutral too.
+        val text = de.get(tip.text)?.asString
+        assertTrue("German translation for surplusInstructions", text != null)
+        assertFalse(text!!.contains("Credits"))
+    }
+
+    @Test fun everyTipHasAGermanTranslation() {
+        val de = json(FeaturesTest::class.java.getResourceAsStream("/l10n/bundle.l10n.de.json")!!.reader(Charsets.UTF_8).readText()).asJsonObject
+        assertEquals(40, TIPS.size)
+        TIPS.forEach { assertTrue(it.id, de.has(it.text)) }
     }
 }

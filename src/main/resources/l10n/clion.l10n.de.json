@@ -73,5 +73,10 @@
   "auto, teal, violet, blue, green, orange, pink or #hex": "auto, teal, violet, blue, green, orange, pink oder #hex",
   "btw: Ask a Side Question": "btw: Nebenfrage stellen",
   "btw: Explain Selection": "btw: Auswahl erklären",
-  "minutes": "Minuten"
+  "minutes": "Minuten",
+  "Start Task (History)": "Aufgabe starten (Verlauf)",
+  "Finish Task (History)": "Aufgabe abschließen (Verlauf)",
+  "Press {0} for a small window beside the editor: ask one quick question about the current session. It knows the chat, the agent's changes and your editor, answers right away and adds nothing to the chat.": "Drück {0} für ein kleines Fenster neben dem Editor: Stell eine kurze Frage zur aktuellen Sitzung. btw kennt den Chat, die Änderungen des Agenten und deinen Editor, antwortet sofort und fügt dem Chat nichts hinzu.",
+  "Same model as your session; if it can't be detected, the model you chose once.": "Gleiches Modell wie deine Sitzung; ist es nicht erkennbar, das einmal gewählte Modell.",
+  "Ctrl+Alt+Shift+B (Cmd+Alt+Shift+B on macOS) opens btw beside the editor: one quick question about the current Copilot session, answered right away while the agent keeps working.": "Strg+Alt+Umschalt+B (Cmd+Alt+Umschalt+B unter macOS) öffnet btw neben dem Editor: eine kurze Frage zur aktuellen Copilot-Sitzung, sofort beantwortet, während der Agent weiterarbeitet."
 }

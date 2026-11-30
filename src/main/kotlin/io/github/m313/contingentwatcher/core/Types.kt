@@ -12,11 +12,11 @@ enum class QuotaUnit(val id: String) {
 
 /** Normalised quota snapshot, independent of the data source. */
 data class QuotaSnapshot(
-    /** Monthly allowance. */
+    /** Monthly allowance (credits or premium requests, see unit). */
     val entitlement: Double,
-    /** Used in the current cycle. */
+    /** Allowance used in the current cycle. */
     val used: Double,
-    /** Remaining in the current cycle (never negative). */
+    /** Allowance remaining in the current cycle (never negative). */
     val remaining: Double,
     /** True if the plan has no limit. */
     val unlimited: Boolean,
@@ -39,7 +39,8 @@ data class QuotaSnapshot(
 data class HistoryPoint(val t: Long, val used: Double)
 
 data class ForecastOptions(
-    val countWeekends: Boolean,
+    /** Work days (0 = Sunday … 6 = Saturday); the budget is spread over these only. Empty = every day. */
+    val workDays: List<Int>,
     /** Amount to keep in reserve; excluded from the daily budget. */
     val reserve: Double,
 )

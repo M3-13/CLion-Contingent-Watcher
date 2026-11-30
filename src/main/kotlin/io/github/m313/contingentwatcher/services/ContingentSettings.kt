@@ -8,9 +8,11 @@ import com.intellij.openapi.components.Storage
 import com.intellij.util.messages.Topic
 import com.intellij.util.xmlb.XmlSerializerUtil
 import io.github.m313.contingentwatcher.btw.ModelMatch
+import io.github.m313.contingentwatcher.core.ActivityBook
 import io.github.m313.contingentwatcher.core.Appearance
 import io.github.m313.contingentwatcher.core.ForecastOptions
 import io.github.m313.contingentwatcher.core.IconStyle
+import io.github.m313.contingentwatcher.core.WorkDays
 
 /** Notified after any setting changed. */
 fun interface SettingsListener {
@@ -44,7 +46,10 @@ class ContingentSettings : PersistentStateComponent<ContingentSettings.SettingsS
         var warningsEnabled: Boolean = true
         var thresholds: MutableList<Int> = mutableListOf(50, 75, 90, 100)
         var paceWarning: Boolean = true
+        /** Deprecated: replaced by workDays (still read when workDays is not set). */
         var countWeekends: Boolean = false
+        /** Work days as ids (mon, tue, …, sun); empty = not set (falls back to countWeekends, then Mon–Fri). */
+        var workDays: MutableList<String> = mutableListOf()
         var reserve: Int = 0
         var tipsEnabled: Boolean = true
         var accentColor: String = "auto"
@@ -53,6 +58,10 @@ class ContingentSettings : PersistentStateComponent<ContingentSettings.SettingsS
         var statusBarColor: String = "auto"
         var surplusHint: Boolean = true
         var activityEnabled: Boolean = true
+        /** Regex for ticket ids in commit messages and branch names. */
+        var ticketPattern: String = ActivityBook.DEFAULT_TICKET_PATTERN
+        /** Ticket link template with an {id} placeholder (empty = no links). */
+        var ticketUrl: String = ""
         var preferredModels: MutableList<String> = ModelMatch.DEFAULT_PREFERRED_MODELS.toMutableList()
         var btwIncludeChat: Boolean = true
         /** chat | included */
@@ -81,7 +90,12 @@ class ContingentSettings : PersistentStateComponent<ContingentSettings.SettingsS
     val thresholds: List<Double> get() = state.thresholds.filter { it in 1..100 }.map { it.toDouble() }
     val reserve: Double get() = maxOf(0, state.reserve).toDouble()
     val iconStyle: IconStyle get() = IconStyle.of(state.statusBarIcon)
-    val forecastOptions: ForecastOptions get() = ForecastOptions(state.countWeekends, reserve)
+    val forecastOptions: ForecastOptions get() = ForecastOptions(workDays, reserve)
+
+    /** Work days, 0 = Sunday … 6 = Saturday: budget.workDays, else the old countWeekends flag, else Mon–Fri. */
+    val workDays: List<Int> get() = WorkDays.read(state.workDays, state.countWeekends)
+
+    val ticketUrl: String get() = state.ticketUrl.trim()
     val preferredModels: List<String> get() = ModelMatch.normalizePreferred(state.preferredModels)
     val display: String get() = state.display.takeIf { it in listOf("remaining", "used", "percent", "dailyBudget") } ?: "remaining"
     val accent: String get() = state.accentColor.takeIf { Appearance.isValidColorSetting(it) } ?: "auto"
