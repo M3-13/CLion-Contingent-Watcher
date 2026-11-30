@@ -18,6 +18,10 @@ import com.google.gson.JsonPrimitive
  * - JSONL: `{ kind: 0, v: snapshot }`, `{ kind: 1, k: path, v }` (set),
  *   `{ kind: 2, k: path, v: items, i? }` (push / splice), `{ kind: 3, k: path }` (delete).
  *   Lines that are a whole session or a single request object are accepted too.
+ *
+ * Besides the conversation it extracts what the agent did (tool calls, terminal
+ * commands, edited files), the session's title and its model.
+ * Mirrors src/btw/chatSessionParse.ts of the VS Code extension.
  */
 object ChatSessionParse {
     data class Options(
@@ -38,7 +42,14 @@ object ChatSessionParse {
         val snapshot: ChatSnapshot?,
         /** Model selected in the chat, if recorded. */
         val modelId: String?,
+        /** The session's title, or its first user prompt (shortened). */
+        val title: String? = null,
+        /** Files the agent edited or created, most recent first (URI strings or paths, unique). */
+        val touchedFiles: List<String> = emptyList(),
     )
+
+    /** What one response says and does: its text (with agent actions as lines) and the files it edited. */
+    data class ResponseAnalysis(val text: String, val edited: List<String>)
 
     private const val MAX_TOOL_LINE = 200
     private const val MIN_PARTIAL = 400
@@ -65,7 +76,12 @@ object ChatSessionParse {
             null
         } else {
             val turns = extractTurns(session, opts)
-            val info = Info(if (turns.isNotEmpty()) selectRecentTurns(turns, opts) else null, extractSessionModel(session))
+            val info = Info(
+                if (turns.isNotEmpty()) selectRecentTurns(turns, opts) else null,
+                extractSessionModel(session),
+                sessionTitle(session, turns),
+                touchedFiles(session, opts),
+            )
             if (info.snapshot != null || info.modelId != null) info else null
         }
     } catch (_: Throwable) {
@@ -271,7 +287,7 @@ object ChatSessionParse {
             if (agentId != null && agentId in skipAgents) continue
             val user = requestText(r).trim()
             if (user.isNotEmpty() && skipPrefixes.any { user.lowercase().startsWith(it) }) continue
-            val assistant = responseText(r.get("response")).trim()
+            val assistant = analyzeResponse(r.get("response")).text.trim()
             if (user.isEmpty() && assistant.isEmpty()) continue
             out.add(ChatTurn(user, assistant))
         }
@@ -289,22 +305,37 @@ object ChatSessionParse {
         return str(r.get("prompt")) ?: ""
     }
 
-    fun responseText(resp: JsonElement?): String {
-        var parts: List<JsonElement> = emptyList()
+    fun responseText(resp: JsonElement?): String = analyzeResponse(resp).text
+
+    /** The parts of a response, or its text if it is a plain string. */
+    private fun responseParts(resp: JsonElement?): Any {
         when {
             resp == null -> {}
-            resp.isJsonArray -> parts = resp.asJsonArray.toList()
+            resp.isJsonArray -> return resp.asJsonArray.toList()
             resp.isJsonObject -> {
                 val o = resp.asJsonObject
-                when {
-                    arr(o.get("value")) != null -> parts = o.getAsJsonArray("value").toList()
-                    arr(o.get("parts")) != null -> parts = o.getAsJsonArray("parts").toList()
-                    str(o.get("value")) != null -> return o.get("value").asString
-                }
+                arr(o.get("value"))?.let { return it.toList() }
+                arr(o.get("parts"))?.let { return it.toList() }
+                str(o.get("value"))?.let { return it }
             }
             str(resp) != null -> return resp.asString
         }
+        return emptyList<JsonElement>()
+    }
+
+    private val EDIT_TOOL = Regex("edit|create|replace|insert|write|apply|patch", RegexOption.IGNORE_CASE)
+    private val TERMINAL_TOOL = Regex("terminal|shell|run_?command|runInTerminal", RegexOption.IGNORE_CASE)
+
+    fun analyzeResponse(resp: JsonElement?): ResponseAnalysis {
+        val raw = responseParts(resp)
+        if (raw is String) return ResponseAnalysis(raw, emptyList())
+        @Suppress("UNCHECKED_CAST")
+        val parts = raw as List<JsonElement>
         val text = StringBuilder()
+        val edited = ArrayList<String>()
+        fun addEdited(ref: String?) {
+            if (ref != null && ref !in edited) edited.add(ref)
+        }
         fun push(s: String?, block: Boolean = false) {
             if (s.isNullOrEmpty()) return
             if (block && text.isNotEmpty() && !text.endsWith("\n")) text.append('\n')
@@ -325,13 +356,93 @@ object ChatSessionParse {
             }
             when (kind) {
                 "inlineReference" -> (str(o.get("name")) ?: refName(o.get("inlineReference")))?.let { push("`$it`") }
-                "toolInvocation", "toolInvocationSerialized" ->
-                    (mdText(o.get("pastTenseMessage")) ?: mdText(o.get("invocationMessage")))?.let { push("[tool] " + oneLine(it, MAX_TOOL_LINE), true) }
-                "textEditGroup" -> refName(o.get("uri"))?.let { push("[edited $it]", true) }
-                else -> {} // thinking, warnings, progress, confirmations…: skip.
+                "toolInvocation", "toolInvocationSerialized" -> {
+                    val toolId = str(o.get("toolId")) ?: ""
+                    val data = obj(o.get("toolSpecificData"))
+                    val command = data?.let { terminalCommand(it) }
+                    val msg = mdText(o.get("pastTenseMessage")) ?: mdText(o.get("invocationMessage"))
+                    if (command != null || (data != null && str(data.get("kind")) == "terminal") || TERMINAL_TOOL.containsMatchIn(toolId)) {
+                        push("[ran] " + oneLine(command ?: plainLinks(msg ?: toolId), MAX_TOOL_LINE), true)
+                    } else if (msg != null || toolId.isNotEmpty()) {
+                        push("[tool] " + oneLine(plainLinks(msg ?: toolId), MAX_TOOL_LINE), true)
+                    }
+                    if (EDIT_TOOL.containsMatchIn(toolId)) {
+                        (uriRefs(o.get("resultDetails")) + uriRefs(data) + fileLinks(msg)).forEach { addEdited(it) }
+                    }
+                }
+                "textEditGroup", "codeblockUri" -> uriRef(o.get("uri"))?.let { ref ->
+                    addEdited(ref)
+                    if (kind == "textEditGroup") push("[edited ${baseName(ref)}]", true)
+                }
+                else -> {} // thinking, warning, progressMessage, confirmation, undoStop, …: not conversation content.
             }
         }
-        return text.toString()
+        return ResponseAnalysis(text.toString(), edited)
+    }
+
+    /** The command line of a terminal tool call, if recorded. */
+    private fun terminalCommand(data: JsonObject): String? {
+        val cl = data.get("commandLine")
+        obj(cl)?.let { return str(it.get("userEdited")) ?: str(it.get("toolEdited")) ?: str(it.get("original")) }
+        return str(cl) ?: str(data.get("command"))
+    }
+
+    /** "[label](file:///x)" → "label" (or the file name) so tool lines stay readable. */
+    private fun plainLinks(s: String): String =
+        Regex("""\[([^\]]*)\]\(([^)\s]+)\)""").replace(s) { m -> m.groupValues[1].ifEmpty { baseName(m.groupValues[2]) } }
+
+    private fun fileLinks(s: String?): List<String> =
+        if (s == null) emptyList() else Regex("""\]\((file://[^)\s]+)\)""").findAll(s).map { it.groupValues[1] }.toList()
+
+    private val URI_SCHEME = Regex("^[a-z][\\w+.-]*://", RegexOption.IGNORE_CASE)
+
+    /** A serialized URI ({ external | fsPath | path }) or a URI string. */
+    private fun uriRef(v: JsonElement?): String? {
+        str(v)?.let { return if (URI_SCHEME.containsMatchIn(it) || it.startsWith("/")) it else null }
+        val o = obj(v) ?: return null
+        obj(o.get("uri"))?.let { return uriRef(it) }
+        val scheme = str(o.get("scheme"))
+        return str(o.get("external")) ?: str(o.get("fsPath")) ?: (if (scheme == null || scheme == "file") str(o.get("path")) else null)
+    }
+
+    private fun uriRefs(v: JsonElement?): List<String> {
+        arr(v)?.let { a -> return a.mapNotNull { uriRef(it) } }
+        return listOfNotNull(uriRef(v))
+    }
+
+    fun baseName(ref: String): String {
+        val name = ref.replace(Regex("[?#].*$"), "").replace(Regex("[\\\\/]+$"), "").split(Regex("[\\\\/]")).lastOrNull() ?: ref
+        return try {
+            java.net.URLDecoder.decode(name.replace("+", "%2B"), Charsets.UTF_8)
+        } catch (_: Exception) {
+            name
+        }
+    }
+
+    // ------------------------------------------------------------------ title and touched files
+
+    private const val MAX_TITLE = 60
+
+    /** The session's custom title, else its first (non-skipped) user prompt, shortened to one line. */
+    fun sessionTitle(session: JsonObject, turns: List<ChatTurn>): String? {
+        val custom = (str(session.get("customTitle")) ?: str(session.get("title")))?.trim()
+        val raw = custom?.takeIf { it.isNotEmpty() } ?: turns.firstOrNull { it.user.isNotBlank() }?.user
+        return raw?.let { oneLine(it, MAX_TITLE) }
+    }
+
+    /** Files the agent edited, most recent request first; skipped (side-question) requests are ignored. */
+    fun touchedFiles(session: JsonObject, opts: Options = Options()): List<String> {
+        val requests = arr(session.get("requests")) ?: return emptyList()
+        val skipPrefixes = opts.skipPrefixes.map { it.lowercase() }
+        val out = ArrayList<String>()
+        for (i in requests.size() - 1 downTo 0) {
+            val r = obj(requests[i]) ?: continue
+            val user = requestText(r).trim().lowercase()
+            if (skipPrefixes.any { user.startsWith(it) }) continue
+            val edited = analyzeResponse(r.get("response")).edited
+            for (j in edited.indices.reversed()) if (edited[j] !in out) out.add(edited[j])
+        }
+        return out
     }
 
     private fun refName(ref: JsonElement?): String? {

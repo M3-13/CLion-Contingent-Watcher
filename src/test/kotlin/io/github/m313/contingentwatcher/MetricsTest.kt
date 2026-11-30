@@ -12,8 +12,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class MetricsTest {
-    private val opts = ForecastOptions(true, 0.0)
+class MetricsTest : UtcZoneTest() {
+    private val opts = ForecastOptions(ALL_DAYS, 0.0)
 
     @Test fun curveStartsAtZeroAndEndsAtCurrentUsage() {
         val now = dateUtc(2026, 10, 15, 12)
@@ -74,7 +74,8 @@ class MetricsTest {
     }
 
     @Test fun demandExtrapolatesPace() {
-        val now = dateUtc(2026, 10, 16)
+        // Half of November, day-granular: Nov 15 counts fully (Nov 16 00:00 would count Nov 16 as a full day too).
+        val now = dateUtc(2026, 10, 15, 18)
         val d = MetricsCalc.compute(snap(200.0, now), emptyList(), opts, now).demand
         assertNotNull(d)
         close(d!!.estimate, 400.0)
@@ -95,7 +96,7 @@ class MetricsTest {
     }
 
     @Test fun demandCountsPaidOverage() {
-        val now = dateUtc(2026, 10, 16)
+        val now = dateUtc(2026, 10, 15, 18) // 15 days incl. today, see above
         val d = MetricsCalc.compute(snap(300.0, now, overagePermitted = true, overageCount = 60.0), emptyList(), opts, now).demand!!
         close(d.estimate, 720.0)
     }

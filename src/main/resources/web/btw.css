@@ -1,29 +1,25 @@
-/* btw answers panel. Uses VS Code theme variables only. */
+/* btw window. Same visual language as the dashboard; VS Code theme variables only. */
 
 :root {
   --fg: var(--vscode-foreground);
   --muted: var(--vscode-descriptionForeground);
   --bg: var(--vscode-editor-background);
-  --accent: var(--vscode-textLink-foreground, var(--vscode-focusBorder));
-  --hairline: var(--vscode-contrastBorder, color-mix(in srgb, var(--vscode-foreground) 10%, transparent));
-  --card-bg: color-mix(in srgb, var(--vscode-foreground) 3.5%, transparent);
-  --card-border: var(--vscode-contrastBorder, var(--vscode-widget-border, color-mix(in srgb, var(--vscode-foreground) 11%, transparent)));
+  --card-bg: color-mix(in srgb, var(--vscode-foreground) 4%, transparent);
+  --card-border: var(--vscode-widget-border, color-mix(in srgb, var(--vscode-foreground) 12%, transparent));
+  --hairline: color-mix(in srgb, var(--vscode-foreground) 9%, transparent);
   --hover: var(--vscode-toolbar-hoverBackground, color-mix(in srgb, var(--vscode-foreground) 10%, transparent));
+  --accent: var(--vscode-panelTitle-activeBorder, var(--vscode-focusBorder));
+  --accent-text: color-mix(in srgb, var(--accent) 72%, var(--fg));
   --code-bg: var(--vscode-textCodeBlock-background, color-mix(in srgb, var(--vscode-foreground) 7%, transparent));
   --mono: var(--vscode-editor-font-family, monospace);
   --mono-size: calc(var(--vscode-editor-font-size, 13px) * 0.95);
-  --radius: 8px;
-  --radius-sm: 5px;
-  --maxw: 880px;
+  --radius: 10px;
+  --radius-sm: 6px;
 }
 
 * { box-sizing: border-box; }
 
-html, body {
-  height: 100%;
-  margin: 0;
-  padding: 0;
-}
+html, body { height: 100%; margin: 0; padding: 0; }
 
 body {
   color: var(--fg);
@@ -32,7 +28,6 @@ body {
   font-size: var(--vscode-font-size, 13px);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
-  overflow: hidden;
 }
 
 .sr-only {
@@ -44,133 +39,204 @@ body {
 }
 
 .i { width: 14px; height: 14px; flex: none; }
-
 :focus { outline: none; }
-:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: 1px;
-}
-
+:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
 button { font: inherit; color: inherit; }
-
-/* ------------------------------------------------------------ layout */
 
 #app {
   display: flex;
   flex-direction: column;
   height: 100%;
+  max-width: 760px;
+  margin: 0 auto;
 }
 
-.scroller {
+/* ------------------------------------------------------------ header */
+
+.top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 8px 6px 14px;
+  border-bottom: 1px solid var(--hairline);
+}
+.tag {
+  flex: none;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  letter-spacing: 0.04em;
+  color: var(--accent-text);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  font-size: 12.5px;
+}
+.title.none { color: var(--muted); font-weight: 400; }
+.model {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 55%;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--card-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.model span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model .i { width: 12px; height: 12px; }
+.model:hover { background: var(--hover); color: var(--fg); }
+.model.unset { border-style: dashed; }
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+  opacity: 0.8;
+}
+.icon-btn:hover { background: var(--hover); opacity: 1; }
+.icon-btn .i { width: 15px; height: 15px; }
+
+/* ------------------------------------------------------------ input */
+
+.ask { padding: 12px 14px 4px; }
+.box {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 5px 5px 5px 11px;
+  border: 1px solid var(--vscode-input-border, var(--card-border));
+  border-radius: var(--radius);
+  background: var(--vscode-input-background);
+}
+.box:focus-within { border-color: var(--vscode-focusBorder); }
+.box textarea {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 22px;
+  max-height: 160px;
+  margin: 2px 0;
+  padding: 1px 0;
+  border: 0;
+  resize: none;
+  background: transparent;
+  color: var(--vscode-input-foreground, var(--fg));
+  font: inherit;
+  line-height: 20px;
+}
+.box textarea:focus-visible { outline: none; }
+.box textarea::placeholder {
+  color: var(--vscode-input-placeholderForeground, var(--muted));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.send {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: var(--radius-sm);
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  cursor: pointer;
+}
+.send:hover { background: var(--vscode-button-hoverBackground); }
+.send:disabled { background: transparent; border-color: transparent; color: var(--muted); opacity: 0.6; cursor: default; }
+.send.stop { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
+.send .i { width: 15px; height: 15px; }
+
+/* ------------------------------------------------------------ body */
+
+.body {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 10px 14px 12px;
+  padding: 10px 14px 16px;
 }
-
-.list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  max-width: var(--maxw);
-  min-height: 100%;
-  margin: 0 auto;
-  justify-content: flex-end;
-}
-
-/* ------------------------------------------------------------ empty state */
 
 .empty {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  margin: auto 0 4px;
-  padding: 12px 2px;
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  padding: 10px 2px;
   color: var(--muted);
 }
 .empty-icon {
   display: grid;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
+  margin-bottom: 4px;
   border-radius: 8px;
-  flex: none;
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  color: var(--accent-text);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
-.empty-icon .i { width: 18px; height: 18px; }
-.empty p { margin: 0; }
+.empty-icon .i { width: 17px; height: 17px; }
+.empty p { margin: 0; max-width: 60ch; text-wrap: pretty; }
 .empty-title { color: var(--fg); font-weight: 600; }
-.empty-body { max-width: 62ch; margin-top: 2px !important; }
-
-.tag {
-  display: inline-block;
-  padding: 0 6px;
-  margin-right: 6px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 17px;
-  letter-spacing: 0.04em;
-  vertical-align: 1px;
-  color: color-mix(in srgb, var(--accent) 80%, var(--fg));
-  background: color-mix(in srgb, var(--accent) 15%, transparent);
-}
-
-/* ------------------------------------------------------------ cards */
 
 .card {
+  padding: 12px;
   border: 1px solid var(--card-border);
   border-radius: var(--radius);
   background: var(--card-bg);
-  padding: 8px 12px 8px;
   animation: enter 0.18s ease-out;
 }
-@keyframes enter {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: none; }
-}
-
-.head {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
+@keyframes enter { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
 .q {
-  flex: 1 1 auto;
-  min-width: 0;
-  margin: 2px 0 0;
-  font-size: 1em;
+  margin: 0 0 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 12px;
   font-weight: 600;
-  line-height: 1.45;
+  color: var(--muted);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-
-.a {
-  margin-top: 4px;
-  overflow-wrap: anywhere;
-}
-
-.meta[hidden] { display: none; }
-.meta {
-  margin: 6px 0 1px;
-  color: var(--muted);
-  font-size: 11.5px;
-}
-.meta .sep { padding: 0 2px; opacity: 0.7; }
-.actions {
+.a { overflow-wrap: anywhere; }
+.foot {
   display: flex;
-  flex: none;
-  gap: 1px;
-  margin: -2px -6px 0 auto;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 7px;
+  border-top: 1px solid var(--hairline);
 }
+.foot[hidden] { display: none; }
+.meta { flex: 1 1 auto; min-width: 0; margin: 0; color: var(--muted); font-size: 11.5px; }
+.meta .sep { padding: 0 2px; opacity: 0.7; }
 
 .tool {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex: none;
   height: 24px;
   padding: 0 7px;
   border: 1px solid transparent;
@@ -184,12 +250,6 @@ button { font: inherit; color: inherit; }
 .tool:hover { background: var(--hover); color: var(--fg); }
 .tool .i { width: 13px; height: 13px; }
 .tool.done { color: var(--vscode-charts-green, var(--fg)); }
-.tool.primary {
-  background: var(--vscode-button-background);
-  color: var(--vscode-button-foreground);
-  border-color: var(--vscode-button-border, transparent);
-}
-.tool.primary:hover { background: var(--vscode-button-hoverBackground); }
 
 .thinking {
   display: flex;
@@ -324,79 +384,15 @@ button { font: inherit; color: inherit; }
   .actions .tool { padding: 0 5px; }
 }
 
-/* ------------------------------------------------------------ composer */
 
-.composer {
-  flex: none;
-  padding: 8px 14px 10px;
-  background: var(--bg);
-}
-.composer > * { max-width: var(--maxw); margin-left: auto; margin-right: auto; }
-.box {
-  display: flex;
-  align-items: flex-end;
-  gap: 6px;
-  padding: 4px 4px 4px 10px;
-  border: 1px solid var(--vscode-input-border, var(--card-border));
-  border-radius: var(--radius);
-  background: var(--vscode-input-background);
-}
-.box:focus-within { border-color: var(--vscode-focusBorder); }
-.box textarea {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 22px;
-  max-height: 140px;
-  margin: 2px 0;
-  padding: 1px 0;
-  border: 0;
-  resize: none;
-  background: transparent;
-  color: var(--vscode-input-foreground, var(--fg));
-  font: inherit;
-  line-height: 20px;
-}
-.box textarea:focus-visible { outline: none; }
-.box textarea::placeholder { color: var(--vscode-input-placeholderForeground, var(--muted)); }
-.send {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  flex: none;
-  padding: 0;
-  border: 1px solid var(--vscode-button-border, transparent);
-  border-radius: var(--radius-sm);
-  background: var(--vscode-button-background);
-  color: var(--vscode-button-foreground);
-  cursor: pointer;
-}
-.send:hover { background: var(--vscode-button-hoverBackground); }
-.send:disabled {
-  background: transparent;
-  border-color: transparent;
-  color: var(--muted);
-  opacity: 0.6;
-  cursor: default;
-}
-.send .i { width: 15px; height: 15px; }
-/* Accessible description of the input only (Enter / Shift+Enter is the usual chat behaviour). */
-.hint {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  white-space: nowrap;
-}
-.box textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-/* ------------------------------------------------------------ high contrast */
+/* ------------------------------------------------------------ high contrast / motion */
 
 body.vscode-high-contrast .card,
 body.vscode-high-contrast-light .card { background: transparent; }
 body.vscode-high-contrast .tool:hover,
-body.vscode-high-contrast-light .tool:hover {
+body.vscode-high-contrast-light .tool:hover,
+body.vscode-high-contrast .model:hover,
+body.vscode-high-contrast-light .model:hover {
   border-color: var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
   background: transparent;
 }

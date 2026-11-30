@@ -9,7 +9,9 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.util.xmlb.XmlSerializerUtil
-import io.github.m313.contingentwatcher.core.ActivityItem
+import com.google.gson.JsonParser
+import io.github.m313.contingentwatcher.core.ActivityBook
+import io.github.m313.contingentwatcher.core.ActivityState
 import io.github.m313.contingentwatcher.core.CycleSummary
 import io.github.m313.contingentwatcher.core.Cycles
 import io.github.m313.contingentwatcher.core.ForecastOptions
@@ -17,8 +19,7 @@ import io.github.m313.contingentwatcher.core.HistoryCompaction
 import io.github.m313.contingentwatcher.core.HistoryPoint
 import io.github.m313.contingentwatcher.core.QuotaSnapshot
 import io.github.m313.contingentwatcher.core.Thresholds
-import java.time.LocalDate
-import java.time.ZoneOffset
+import io.github.m313.contingentwatcher.core.Time
 
 /**
  * Persists history and notification state locally (counterpart of VS Code's
@@ -76,7 +77,7 @@ class ContingentStore : PersistentStateComponent<ContingentStore.Data> {
         val newCycle = prev != null && (Thresholds.cycleKey(prev.resetDate) != Thresholds.cycleKey(snap.resetDate) || snap.used < prev.used)
         if (newCycle && prev != null) {
             // Archive the finished cycle before its history is dropped.
-            val summary = Cycles.summarize(prev, history, ForecastOptions(true, 0.0), prev.fetchedAt)
+            val summary = Cycles.summarize(prev, history, ForecastOptions(emptyList(), 0.0), prev.fetchedAt)
             data.cycles = gson.toJson(Cycles.add(cycles, summary))
             history = ArrayList()
         }
@@ -118,16 +119,23 @@ class ContingentStore : PersistentStateComponent<ContingentStore.Data> {
         data.snoozeUntil = 0
     }
 
-    private fun utcToday(): String = LocalDate.now(ZoneOffset.UTC).toString()
+    // "Today" is the user's local day (not the UTC date), so the pace warning
+    // appears at most once per local day in every time zone.
+    fun paceWarnedToday(now: Long = System.currentTimeMillis()): Boolean = data.paceWarnedDay == Time.localIsoDate(now)
 
-    fun paceWarnedToday(): Boolean = data.paceWarnedDay == utcToday()
-
-    fun markPaceWarned() {
-        data.paceWarnedDay = utcToday()
+    fun markPaceWarned(now: Long = System.currentTimeMillis()) {
+        data.paceWarnedDay = Time.localIsoDate(now)
     }
 
-    var activity: List<ActivityItem>
-        get() = read<List<ActivityItem?>>(data.activity, emptyList()).filterNotNull().filter { it.id != null }
+    /** Activity history (format v2); old per-branch/per-day items are migrated on read. */
+    var activity: ActivityState
+        get() = ActivityBook.migrate(
+            try {
+                if (data.activity.isBlank()) null else JsonParser.parseString(data.activity)
+            } catch (_: Exception) {
+                null
+            },
+        )
         set(v) {
             data.activity = gson.toJson(v)
         }

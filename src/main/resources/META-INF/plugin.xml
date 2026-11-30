@@ -9,9 +9,12 @@
     <ul>
       <li>Status bar: remaining, used, percent or daily budget, with a fill-level icon.</li>
       <li>Dashboard with four tabs: overview (gauge, today, daily budget, pace, buffer, forecast, daily chart),
-          history (activity per git branch, monthly review, usage per model), tips and settings.</li>
-      <li><b>btw</b>: quick side questions in their own window (Ctrl+Alt+Shift+B), answered with your editor context
-          and not mixed into your main task.</li>
+          history (work items that end with your own commit or a finished task, grouped by ticket; monthly review;
+          usage per model), tips and settings.</li>
+      <li>Work days: spread the budget over the days you actually work (e.g. part-time Mon/Tue/Thu).</li>
+      <li><b>btw</b>: one quick side question about the current Copilot session in a small window beside the editor
+          (Ctrl+Alt+Shift+B), answered right away from the chat, the uncommitted changes and your editor, while the agent
+          keeps working. Nothing is added to the chat.</li>
       <li>Threshold, pace and "use it or lose it" notifications; saving tips; German and English.</li>
     </ul>
     <p>Uses the sign-in of the GitHub Copilot plugin or a GitHub account from the IDE. All data stays local; no telemetry.
@@ -29,6 +32,8 @@
                     interface="io.github.m313.contingentwatcher.services.IdeGitHubAccounts" dynamic="true"/>
     <extensionPoint qualifiedName="io.github.m313.contingentwatcher.branchProvider"
                     interface="io.github.m313.contingentwatcher.services.BranchProvider" dynamic="true"/>
+    <extensionPoint qualifiedName="io.github.m313.contingentwatcher.btwGitSource"
+                    interface="io.github.m313.contingentwatcher.btw.BtwGitSource" dynamic="true"/>
   </extensionPoints>
 
   <extensions defaultExtensionNs="com.intellij">
@@ -63,6 +68,11 @@
       </action>
       <action id="ContingentWatcher.BtwShow" class="io.github.m313.contingentwatcher.actions.BtwShowAction"
               text="Copilot Contingent: Show btw Window"/>
+      <separator/>
+      <action id="ContingentWatcher.StartTask" class="io.github.m313.contingentwatcher.actions.StartTaskAction"
+              text="Copilot Contingent: Start Task (History)"/>
+      <action id="ContingentWatcher.FinishTask" class="io.github.m313.contingentwatcher.actions.FinishTaskAction"
+              text="Copilot Contingent: Finish Task (History)"/>
       <separator/>
       <action id="ContingentWatcher.SignIn" class="io.github.m313.contingentwatcher.actions.SignInAction"
               text="Copilot Contingent: Sign in with GitHub"/>

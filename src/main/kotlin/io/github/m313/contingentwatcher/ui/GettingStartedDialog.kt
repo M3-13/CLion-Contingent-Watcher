@@ -67,7 +67,7 @@ class GettingStartedDialog(private val project: Project?) : DialogWrapper(projec
                 step(
                     4,
                     L10n.t("Side questions with btw"),
-                    L10n.t("Ctrl+Alt+Shift+B (Cmd+Alt+Shift+B on macOS) opens the btw window: quick side questions that are not mixed into your main task."),
+                    L10n.t("Ctrl+Alt+Shift+B (Cmd+Alt+Shift+B on macOS) opens btw beside the editor: one quick question about the current Copilot session, answered right away while the agent keeps working."),
                     L10n.t("Ask btw"),
                 ) { Ui.openBtw(project, focusInput = true) },
             )

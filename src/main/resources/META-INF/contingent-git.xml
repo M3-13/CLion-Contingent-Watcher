@@ -1,5 +1,6 @@
 <idea-plugin>
   <extensions defaultExtensionNs="io.github.m313.contingentwatcher">
     <branchProvider implementation="io.github.m313.contingentwatcher.integration.GitBranchProvider"/>
+    <btwGitSource implementation="io.github.m313.contingentwatcher.btw.BtwGit4Idea"/>
   </extensions>
 </idea-plugin>

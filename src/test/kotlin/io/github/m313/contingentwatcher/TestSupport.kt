@@ -5,7 +5,10 @@ import com.google.gson.JsonParser
 import io.github.m313.contingentwatcher.core.QuotaSnapshot
 import io.github.m313.contingentwatcher.core.QuotaUnit
 import io.github.m313.contingentwatcher.core.Time
+import org.junit.After
 import org.junit.Assert.assertTrue
+import org.junit.Before
+import java.time.ZoneId
 
 const val DAY = 86_400_000L
 const val HOUR = 3_600_000L
@@ -43,3 +46,31 @@ fun snap(
     quotaId = "premium_interactions",
     fetchedAt = now,
 )
+
+/** Runs fn with Time.zone set to the given zone (like TZ=… in the VS Code tests). */
+fun <T> withZone(id: String, fn: () -> T): T {
+    val prev = Time.zone
+    Time.zone = ZoneId.of(id)
+    try {
+        return fn()
+    } finally {
+        Time.zone = prev
+    }
+}
+
+/** Expectations hand-computed for UTC days: work days are local days, so pin the zone. */
+abstract class UtcZoneTest {
+    private var prev: ZoneId = Time.zone
+
+    @Before fun pinUtc() {
+        prev = Time.zone
+        Time.zone = ZoneId.of("UTC")
+    }
+
+    @After fun restoreZone() {
+        Time.zone = prev
+    }
+}
+
+val ALL_DAYS: List<Int> = emptyList()
+val WEEKDAYS: List<Int> = listOf(1, 2, 3, 4, 5)

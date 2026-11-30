@@ -21,23 +21,30 @@ import com.intellij.openapi.wm.IdeFocusManager
 import com.intellij.openapi.wm.IdeFrame
 import com.intellij.util.concurrency.AppExecutorUtil
 import io.github.m313.contingentwatcher.core.ActivityBook
-import io.github.m313.contingentwatcher.core.ActivityItem
 import io.github.m313.contingentwatcher.core.ActivityKey
+import io.github.m313.contingentwatcher.core.ActivityState
+import io.github.m313.contingentwatcher.core.CommitInfo
+import io.github.m313.contingentwatcher.core.ManualTask
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
-/** Repository and branch of a file. */
+/** Repository and branch of a file; `commit` is the HEAD commit hash. */
 data class BranchInfo(val repoName: String, val branch: String, val rootPath: String, val commit: String?)
 
 /** Implemented by the optional Git integration (Git4Idea). */
 interface BranchProvider {
     fun branchInfo(project: Project, file: VirtualFile?): BranchInfo?
 
-    /** First line of the commit message (may run git; call off the EDT). */
-    fun commitSubject(project: Project, info: BranchInfo): String?
+    /** All repositories of the project with their current branch and HEAD commit. */
+    fun repositories(project: Project): List<BranchInfo> = emptyList()
+
+    /** Details of a commit (runs git; call off the EDT). */
+    fun commit(project: Project, rootPath: String, hash: String): CommitInfo? = null
+
+    /** The repository's user.email (falls back to the global git config; runs git, call off the EDT). */
+    fun userEmail(project: Project, rootPath: String): String? = null
 
     companion object {
         val EP: ExtensionPointName<BranchProvider> = ExtensionPointName.create("io.github.m313.contingentwatcher.branchProvider")
@@ -45,8 +52,10 @@ interface BranchProvider {
 }
 
 /**
- * Records active editor time and quota usage per git branch. "Active" means the
- * IDE is focused and there was editor activity in the last 5 minutes.
+ * Records active editor time and allowance usage. Per repo+branch an open
+ * unit collects the time until the user's next own commit closes it; a
+ * manually started task takes all time while it runs. "Active" means the IDE
+ * is focused and there was editor activity in the last 5 minutes.
  * Everything stays local.
  */
 @Service(Service.Level.APP)
@@ -54,9 +63,13 @@ class ActivityTracker : Disposable {
     @Volatile
     private var lastSignal = System.currentTimeMillis()
     private var timer: ScheduledFuture<*>? = null
-    private val detailCache = ConcurrentHashMap<String, String>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val store get() = ContingentStore.instance
+
+    /** In-memory copy of the stored activity state; changed only under the lock. */
+    @Volatile
+    private var state: ActivityState = store.activity
+    private val lock = Any()
 
     init {
         val signal = { lastSignal = System.currentTimeMillis() }
@@ -78,19 +91,20 @@ class ActivityTracker : Disposable {
                 override fun applicationActivated(ideFrame: IdeFrame) = signal()
             },
         )
-        setEnabled(ContingentSettings.instance.state.activityEnabled)
+        // HEAD checks run even while tracking is off, so the known HEADs stay current
+        // and turning tracking on later never counts old commits.
+        timer = AppExecutorUtil.getAppScheduledExecutorService().scheduleWithFixedDelay({ tick() }, TICK_MS, TICK_MS, TimeUnit.MILLISECONDS)
+        ApplicationManager.getApplication().executeOnPooledThread { runCatching { checkHeads() } }
     }
 
     fun addListener(l: () -> Unit) {
         listeners.add(l)
     }
 
+    /** Kept for the settings listener; the timer always runs and checks the setting itself. */
+    @Suppress("UNUSED_PARAMETER")
     fun setEnabled(enabled: Boolean) {
-        timer?.cancel(false)
-        timer = null
-        if (enabled) {
-            timer = AppExecutorUtil.getAppScheduledExecutorService().scheduleWithFixedDelay({ tick() }, TICK_MS, TICK_MS, TimeUnit.MILLISECONDS)
-        }
+        fire()
     }
 
     private val enabled get() = ContingentSettings.instance.state.activityEnabled
@@ -138,55 +152,113 @@ class ActivityTracker : Disposable {
         return key
     }
 
-    private fun detail(project: Project): String? {
-        val info = branchInfo(project) ?: return null
-        val commit = info.commit ?: return null
-        detailCache[commit]?.let { return it }
-        for (p in BranchProvider.EP.extensionList) {
-            val s = try {
-                p.commitSubject(project, info)
-            } catch (_: Throwable) {
-                null
-            }
-            if (s != null) {
-                detailCache[commit] = s.lineSequence().first().take(120)
-                return detailCache[commit]
+    // ------------------------------------------------------------------ commits
+
+    /** Closes open units when HEAD moved because of the user's own commit(s), for every repository. */
+    @Synchronized
+    private fun checkHeads() {
+        val projects = ProjectManager.getInstance().openProjects.filter { !it.isDisposed }
+        for (project in projects) {
+            for (p in BranchProvider.EP.extensionList) {
+                val repos = try {
+                    p.repositories(project)
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                for (repo in repos) {
+                    try {
+                        checkHead(project, p, repo)
+                    } catch (_: Throwable) {
+                    }
+                }
             }
         }
-        return null
     }
+
+    private fun checkHead(project: Project, provider: BranchProvider, repo: BranchInfo) {
+        val head = repo.commit ?: return
+        val root = repo.rootPath
+        val prev = state.heads[root]
+        if (head == prev) return
+        val now = System.currentTimeMillis()
+        // git runs outside the lock; the result is applied to the then-current state.
+        val commits = if (enabled && prev != null) {
+            ActivityBook.newOwnCommits(prev, head, { h -> provider.commit(project, root, h) }, provider.userEmail(project, root), now)
+        } else {
+            emptyList()
+        }
+        val key = ActivityKey(repo.repoName, repo.branch)
+        update { s ->
+            var next = s
+            for (c in commits) next = ActivityBook.closeWithCommit(next, key, c, now)
+            ActivityBook.setHead(next, root, head)
+        }
+    }
+
+    // ------------------------------------------------------------------ time and usage
 
     private fun tick() {
-        val now = System.currentTimeMillis()
-        if (!enabled || !ApplicationManager.getApplication().isActive || now - lastSignal > ActivityBook.IDLE_MS) return
-        val project = currentProject() ?: return
-        val key = currentKey() ?: return
-        synchronized(this) {
-            store.activity = ActivityBook.addActiveTime(store.activity, key, now, TICK_MS, detail(project))
+        try {
+            checkHeads()
+        } catch (_: Throwable) {
         }
-        fire()
+        val now = System.currentTimeMillis()
+        if (!enabled || !ActivityBook.countsAsActive(now, lastSignal, ApplicationManager.getApplication().isActive)) return
+        val key = currentKey()
+        update { ActivityBook.addActiveTime(it, key, now, TICK_MS) }
     }
 
-    /** Attributes newly used quota to the current item. */
+    /** Attributes newly used allowance to the manual task or the open unit. Call off the EDT. */
     fun recordUsage(delta: Double) {
-        val key = currentKey()
+        val now = System.currentTimeMillis()
         // Only attribute if the user was actually working recently.
-        if (!enabled || key == null || delta <= 0 || System.currentTimeMillis() - lastSignal > 4 * ActivityBook.IDLE_MS) return
-        synchronized(this) {
-            store.activity = ActivityBook.addUsage(store.activity, key, System.currentTimeMillis(), delta)
+        if (!enabled || delta <= 0 || !ActivityBook.attributesUsage(now, lastSignal)) return
+        val key = currentKey()
+        update { ActivityBook.addUsage(it, key, now, delta) }
+    }
+
+    val manualTask: ManualTask? get() = state.manual
+
+    /** Starts a manual task; a running one is finished first. Call off the EDT. */
+    fun startTask(name: String) {
+        val key = currentKey()
+        update { ActivityBook.startManual(it, name, key, System.currentTimeMillis()) }
+    }
+
+    /** Finishes the running manual task. Returns it, or null if none was running. */
+    fun finishTask(): ManualTask? {
+        var finished: ManualTask? = null
+        update {
+            finished = it.manual
+            ActivityBook.finishManual(it, System.currentTimeMillis())
         }
-        fire()
+        return finished
     }
 
     fun clear() {
-        store.activity = emptyList()
-        fire()
+        // Keep the known HEADs, so the next commit is still detected.
+        update { ActivityState(heads = it.heads) }
+    }
+
+    /** Changes the state under the lock, stores it and notifies listeners (only if it changed). */
+    private fun update(change: (ActivityState) -> ActivityState) {
+        val changed = synchronized(lock) {
+            val next = change(state)
+            if (next == state) {
+                false
+            } else {
+                state = next
+                store.activity = next
+                true
+            }
+        }
+        if (changed) fire()
     }
 
     private fun fire() = listeners.forEach { runCatching { it() } }
 
-    /** Items and the "active" check. Safe on the EDT: uses the cached key and refreshes it in the background. */
-    fun snapshot(): Pair<List<ActivityItem>, (ActivityItem) -> Boolean> {
+    /** The state and the current key. Safe on the EDT: uses the cached key and refreshes it in the background. */
+    fun snapshot(): Pair<ActivityState, ActivityKey?> {
         val key = cachedKey
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
@@ -194,8 +266,7 @@ class ActivityTracker : Disposable {
             } catch (_: Throwable) {
             }
         }
-        val now = System.currentTimeMillis()
-        return store.activity to { i: ActivityItem -> ActivityBook.isActive(i, key, now) }
+        return state to key
     }
 
     override fun dispose() {

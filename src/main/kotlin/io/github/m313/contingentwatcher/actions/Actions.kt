@@ -31,7 +31,7 @@ abstract class ContingentAction(private val english: String) : DumbAwareAction()
 }
 
 class RefreshAction : ContingentAction("Refresh Quota") {
-    override fun actionPerformed(e: AnActionEvent) = ContingentService.instance.refresh()
+    override fun actionPerformed(e: AnActionEvent) = ContingentService.instance.manualRefresh()
 }
 
 class ShowDetailsAction : ContingentAction("Show Quota Details") {
@@ -64,6 +64,20 @@ class ShowLogAction : ContingentAction("Show Log") {
 
 class ConfigureBillingTokenAction : ContingentAction("Set Up Usage per Model") {
     override fun actionPerformed(e: AnActionEvent) = BillingService.instance.configure(e.project)
+}
+
+/** Starts a manual task for the history: all active time and usage count for it until it is finished. */
+class StartTaskAction : ContingentAction("Start Task (History)") {
+    override fun actionPerformed(e: AnActionEvent) = ContingentService.instance.startTask(e.project)
+}
+
+class FinishTaskAction : ContingentAction("Finish Task (History)") {
+    override fun update(e: AnActionEvent) {
+        super.update(e)
+        e.presentation.isEnabled = ActivityTracker.instance.manualTask != null
+    }
+
+    override fun actionPerformed(e: AnActionEvent) = ContingentService.instance.finishTask()
 }
 
 class GettingStartedAction : ContingentAction("Get Started") {

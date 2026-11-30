@@ -11,21 +11,35 @@
 
   /** @type {any} */
   let model = null;
-  let introPending = true;
+  /** A refresh was clicked and its result hasn't arrived yet (instant feedback). */
+  let refreshPending = false;
+  /** Show "updated just now" until this time (epoch ms). */
+  let refreshedFlashUntil = 0;
+  /** JSON of the last rendered model, to skip identical updates. */
+  let lastJson = '';
+  /** Model revision; a panel is re-rendered when shown only if it was rendered for an older one. */
+  let rev = 0;
+  /** @type {Record<string, number>} */
+  const panelRev = {};
   let addingThreshold = false;
-  let addingModel = false;
   /** @type {ResizeObserver | undefined} */
   let chartObserver;
   let chartWidth = 0;
 
   const TABS = ['overview', 'history', 'tips', 'settings'];
+  // State survives the webview being re-created (e.g. after switching views):
+  // the last model is rendered synchronously on load, so there is no skeleton flash.
   const saved = safe(() => vscode.getState()) || {};
   const ui = {
     tab: TABS.includes(saved.tab) ? saved.tab : 'overview',
+    /** Scroll position per tab. @type {Record<string, number>} */
+    scroll: saved.scroll && typeof saved.scroll === 'object' ? saved.scroll : {},
   };
+  /** The intro animation plays once per webview, never again after a re-creation. */
+  let introPending = !saved.introDone && !saved.model;
 
   function persist() {
-    safe(() => vscode.setState({ tab: ui.tab }));
+    safe(() => vscode.setState({ tab: ui.tab, scroll: ui.scroll, introDone: !introPending, model: model && model.state === 'ok' ? model : undefined }));
   }
 
   /** Mirrors ACCENT_PRESETS in src/core/appearance.ts. */
@@ -202,6 +216,8 @@
     trash: S('<path d="M2.75 4.25h10.5M6.25 4.25V2.75h3.5v1.5M4 4.25l.6 9h6.8l.6-9"/>'),
     check: S('<path d="M3.25 8.5 6.5 11.5l6.25-7"/>'),
     aside: S('<path d="M2.5 3.5h7.5v5H6l-2.5 2v-2h-1z"/><path d="M12 6.5h1.5v5.25h-1v1.75l-2.25-1.75H7.5V10.5"/>'),
+    tag: S('<path d="M2.25 2.25h5.5l6 6-5.5 5.5-6-6z"/><circle cx="5.25" cy="5.25" r="1" fill="currentColor"/>'),
+    commit: S('<circle cx="8" cy="8" r="2.5"/><path d="M1.5 8h4M10.5 8h4"/>'),
     pause: S('<circle cx="8" cy="8" r="6"/><path d="M6.5 5.75v4.5M9.5 5.75v4.5"/>'),
   };
 
@@ -258,16 +274,142 @@
       <g class="g-segs">${segs}</g>${marker}</svg>`;
   }
 
+  // ---------------------------------------------------------------- other widget styles
+  // Large versions of the status bar icon styles. Like the gauge: 4 segments,
+  // filled by the remaining share, with the plan marker ("should be left today").
+
+  const GRAD = (x1, x2) =>
+    `<defs><linearGradient id="g-grad" x1="${x1}" y1="0" x2="${x2}" y2="0" gradientUnits="userSpaceOnUse">
+      <stop class="g-stop0" offset="0"/><stop class="g-stop1" offset="1"/></linearGradient></defs>`;
+
+  /** Position (0..1 share) → coordinate along 4 cells laid out from x0 with width w and gap g. */
+  function cellPos(share, x0, w, g) {
+    const s4 = clamp(share, 0, 1) * 4;
+    const i = Math.min(3, Math.floor(s4));
+    return x0 + i * (w + g) + (s4 - i) * w;
+  }
+
+  function planTitle(planShare) {
+    return `<title>${esc(raw('planMarker', fmt(planShare * (model.quota.entitlement || 0))))}</title>`;
+  }
+
+  function batterySvg(share, planShare) {
+    const x0 = 20;
+    const w = 37.5;
+    const g = 6;
+    let cells = '';
+    for (let i = 0; i < 4; i++) {
+      const x = x0 + i * (w + g);
+      const f = clamp(share * 4 - i, 0, 1);
+      cells += `<rect class="w-track" x="${x}" y="20" width="${w}" height="52" rx="5"/>`;
+      if (f > 0) {
+        cells += `<rect class="w-fill" x="${x}" y="20" width="${(w * f).toFixed(2)}" height="52" rx="5"/>`;
+      }
+    }
+    let marker = '';
+    if (planShare !== undefined) {
+      const x = cellPos(planShare, x0, w, g).toFixed(2);
+      marker = `<g class="g-plan">${planTitle(planShare)}<line x1="${x}" y1="14" x2="${x}" y2="78"/><circle cx="${x}" cy="7" r="2.6"/></g>`;
+    }
+    return `<svg class="g-svg" viewBox="0 0 220 92" aria-hidden="true" focusable="false">${GRAD(20, 188)}
+      <rect class="w-shell" x="10" y="10" width="188" height="72" rx="13"/><rect class="w-cap" x="201" y="33" width="9" height="26" rx="3"/>
+      ${cells}${marker}</svg>`;
+  }
+
+  function barsSvg(share, planShare) {
+    const x0 = 14;
+    const w = 40;
+    const g = 11.33;
+    const base = 100;
+    const heights = [34, 52, 70, 88];
+    let bars = '';
+    for (let i = 0; i < 4; i++) {
+      const x = (x0 + i * (w + g)).toFixed(2);
+      const h = heights[i];
+      const f = clamp(share * 4 - i, 0, 1);
+      bars += `<rect class="w-track" x="${x}" y="${base - h}" width="${w}" height="${h}" rx="6"/>`;
+      if (f > 0) {
+        const fh = Math.max(4, h * f);
+        bars += `<rect class="w-fill" x="${x}" y="${(base - fh).toFixed(2)}" width="${w}" height="${fh.toFixed(2)}" rx="6"/>`;
+      }
+    }
+    let marker = '';
+    if (planShare !== undefined) {
+      const x = cellPos(planShare, x0, w, g).toFixed(2);
+      marker = `<g class="g-plan">${planTitle(planShare)}<line x1="${x}" y1="${base + 3}" x2="${x}" y2="${base + 11}"/></g>`;
+    }
+    return `<svg class="g-svg" viewBox="0 0 220 112" aria-hidden="true" focusable="false">${GRAD(14, 206)}${bars}${marker}</svg>`;
+  }
+
+  function ringSvg(share, planShare) {
+    const c = 100;
+    const r = 82;
+    const pt = (deg, rr = r) => {
+      const a = ((deg - 90) * Math.PI) / 180;
+      return [c + rr * Math.cos(a), c + rr * Math.sin(a)];
+    };
+    const gap = 4;
+    const seg = (i) => [i * 90 + gap / 2, (i + 1) * 90 - gap / 2];
+    const arcD = (a0, a1) => {
+      const [x0, y0] = pt(a0);
+      const [x1, y1] = pt(a1);
+      return `M${x0.toFixed(2)} ${y0.toFixed(2)}A${r} ${r} 0 0 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+    };
+    let segs = '';
+    for (let i = 0; i < 4; i++) {
+      const d = arcD(...seg(i));
+      const f = clamp(share * 4 - i, 0, 1);
+      segs += `<path class="g-track" d="${d}"/>`;
+      if (f > 0) {
+        segs += `<path class="g-fill" data-seg="${i}" data-f="${f.toFixed(4)}" d="${d}" pathLength="1" stroke-dasharray="${f.toFixed(4)} 2"/>`;
+      }
+    }
+    let marker = '';
+    if (planShare !== undefined) {
+      const s4 = clamp(planShare, 0, 1) * 4;
+      const i = Math.min(3, Math.floor(s4));
+      const [a0, a1] = seg(i);
+      const a = a0 + (s4 - i) * (a1 - a0);
+      const [x0, y0] = pt(a, r - 13);
+      const [x1, y1] = pt(a, r + 13);
+      const [xd, yd] = pt(a, r + 17);
+      marker = `<g class="g-plan">${planTitle(planShare)}<line x1="${x0.toFixed(2)}" y1="${y0.toFixed(2)}" x2="${x1.toFixed(2)}" y2="${y1.toFixed(2)}"/>
+        <circle cx="${xd.toFixed(2)}" cy="${yd.toFixed(2)}" r="2.6"/></g>`;
+    }
+    return `<svg class="g-svg" viewBox="0 0 200 200" aria-hidden="true" focusable="false">${GRAD(18, 182)}<g class="g-segs">${segs}</g>${marker}</svg>`;
+  }
+
+  /** The overview widget in the style chosen for the status bar icon. */
+  function widget(share, planShare, center, ends) {
+    const style = (model.settings && model.settings.statusBarIcon) || 'gauge';
+    switch (style) {
+      case 'battery':
+        return `<div class="widget w-battery">${batterySvg(share, planShare)}</div><div class="widget-text">${center}</div>`;
+      case 'bars':
+        return `<div class="widget w-bars">${barsSvg(share, planShare)}</div><div class="widget-text">${center}</div>`;
+      case 'ring':
+        return `<div class="widget w-ring">${ringSvg(share, planShare)}<div class="gauge-center w-center">${center}</div></div>`;
+      default:
+        return `<div class="widget w-gauge">${gaugeSvg(share, planShare)}${ends || ''}<div class="gauge-center">${center}</div></div>`;
+    }
+  }
+
   // ---------------------------------------------------------------- sections
 
   function header() {
     const q = model.quota;
     const plan = q && q.plan ? `<span class="badge" title="${t('plan')}">${esc(q.plan.charAt(0).toUpperCase() + q.plan.slice(1))}</span>` : '';
-    const updated = q ? `<span class="updated" id="updated">${esc(raw('updated', relativePast(q.fetchedAt)))}</span>` : '';
+    const flash = Date.now() < refreshedFlashUntil;
+    const updated = q
+      ? `<span class="updated${flash ? ' flash' : ''}" id="updated" role="status" aria-live="polite">${
+          flash ? `${icon.check || '✓'} ${esc(t('refreshedNow'))}` : esc(raw('updated', relativePast(q.fetchedAt)))
+        }</span>`
+      : '';
+    const busy = model.refreshing || refreshPending;
     const stale = model.stale ? `<span class="badge badge-warn" title="${t('offlineHint')}">${icon.history}${t('offline')}</span>` : '';
     return `<header class="topbar">
       <div class="topbar-meta">${updated}${stale}${plan}</div>
-      <button class="icon-btn" data-cmd="refresh" data-k="refresh-top" title="${t('refresh')}" aria-label="${t('refresh')}">${icon.refresh}</button>
+      <button class="icon-btn${busy ? ' spinning' : ''}" data-cmd="refresh" data-k="refresh-top" title="${t('refresh')}" aria-label="${t('refresh')}" aria-busy="${busy}"${busy ? ' disabled' : ''}>${icon.refresh}</button>
     </header>`;
   }
 
@@ -288,9 +430,12 @@
 
     if (q.unlimited) {
       return `<section class="card hero st-unlimited" aria-label="${t('title')}">
-        <div class="gauge" role="img" aria-label="${t('unlimited')}">${gaugeSvg(1)}
-          <div class="gauge-center"><span class="gauge-spark">${icon.spark}</span><span class="gauge-value">∞</span>
-          <span class="gauge-unit">${t('usedThisCycle', fmt(q.used), q.unitLabel)}</span></div></div>
+        <div class="gauge" role="img" aria-label="${t('unlimited')}">${widget(
+          1,
+          undefined,
+          `<span class="gauge-spark">${icon.spark}</span><span class="gauge-value">∞</span>
+          <span class="gauge-unit">${t('usedThisCycle', fmt(q.used), q.unitLabel)}</span>`,
+        )}</div>
         <div class="hero-meta">${chip}${reset}</div>
         <p class="hero-note">${t('unlimitedHint')}</p></section>`;
     }
@@ -299,23 +444,20 @@
     const share = ent > 0 ? q.remaining / ent : 0;
     const planShare = f.cycleElapsed !== undefined ? 1 - f.cycleElapsed : undefined;
     const elapsed = clamp((f.cycleElapsed || 0) * 100, 0, 100);
-    const used = clamp(q.usedPercent, 0, 100);
     const label = raw('gaugeLabel', fmt(q.remaining), fmt(ent), q.unitLabel, Math.round(q.usedPercent));
 
     return `<section class="card hero st-${esc(status)}" aria-label="${t('title')}">
-      <div class="gauge" role="img" aria-label="${esc(label)}">${gaugeSvg(share, planShare)}
-        <span class="g-end g-end-l" aria-hidden="true">0</span><span class="g-end g-end-r" aria-hidden="true">${fmt(ent)}</span>
-        <div class="gauge-center"><span class="gauge-spark">${icon.spark}</span>
-          <span class="gauge-value">${fmt(q.remaining)}</span>
-          <span class="gauge-unit">${t('leftOf', fmt(ent), q.unitLabel)}</span></div>
-      </div>
+      <div class="gauge" role="img" aria-label="${esc(label)}">${widget(
+        share,
+        planShare,
+        `<span class="gauge-spark">${icon.spark}</span><span class="gauge-value">${fmt(q.remaining)}</span>
+          <span class="gauge-unit">${t('leftOf', fmt(ent), q.unitLabel)}</span>`,
+        `<span class="g-end g-end-l" aria-hidden="true">0</span><span class="g-end g-end-r" aria-hidden="true">${fmt(ent)}</span>`,
+      )}</div>
       <div class="hero-meta">${chip}${reset}</div>
       <div class="compare">
         <div class="cmp-row"><span class="cmp-label">${t('monthElapsed')}</span><span class="cmp-val">${pct(elapsed)}</span>
           <div class="meter meter-time"><span class="meter-fill" data-w="${elapsed}"></span></div></div>
-        <div class="cmp-row"><span class="cmp-label">${t('allowanceUsed')}</span><span class="cmp-val">${pct(q.usedPercent)}</span>
-          <div class="meter meter-used ${used > elapsed + 2 ? 'over' : ''}"><span class="meter-fill" data-w="${used}"></span>
-          <span class="meter-mark" data-l="${elapsed}" title="${t('monthElapsed')}: ${pct(elapsed)}"></span></div></div>
       </div>
     </section>`;
   }
@@ -414,7 +556,8 @@
       return '';
     }
     const anyEst = m.daily.some((d) => d.estimated);
-    const anyEmpty = m.daily.some((d) => d.exhausted);
+    const anyEmpty = m.daily.some((d) => d.exhausted) || (!model.quota.unlimited && model.quota.entitlement > 0 && model.quota.remaining <= 0);
+    const anyOff = m.daily.some((d) => d.offDay);
     const showPlan = !model.quota.unlimited && m.planPerDay > 0;
     const showBudget = !model.quota.unlimited && model.forecast && model.forecast.dailyBudget > 0;
     const legend = [
@@ -423,7 +566,7 @@
       showBudget ? `<span class="lg"><span class="sw sw-ghost"></span>${t('dailyBudget')}</span>` : '',
       anyEst ? `<span class="lg"><span class="sw sw-est"></span>${t('legendEstimated')}</span>` : '',
       anyEmpty ? `<span class="lg"><span class="sw sw-empty"></span>${t('legendEmpty')}</span>` : '',
-      `<span class="lg"><span class="sw sw-weekend"></span>${t('legendWeekend')}</span>`,
+      anyOff ? `<span class="lg"><span class="sw sw-off"></span>${t('legendOffDay')}</span>` : '',
     ].join('');
     return `<section class="card chart-card st-${esc((model.forecast && model.forecast.status) || 'onTrack')}" aria-labelledby="chart-title">
       <div class="card-head"><h2 id="chart-title">${icon.bars}${t('dailyUsage')}</h2></div>
@@ -441,16 +584,20 @@
     const m = model.metrics;
     const q = model.quota;
     const f = model.forecast;
-    const settings = model.settings || {};
+    const workDays = (model.settings && model.settings.workDays) || [1, 2, 3, 4, 5];
     const days = m.daily.map((d) => ({ ...d, day: parseDay(d.date), future: false }));
     // Future calendar days until the reset, shown as ghosts at today's daily budget.
     const last = days[days.length - 1].day;
-    const resetDay = startOfDay(new Date(q.resetDate));
-    // Once the allowance is empty, the rest of the cycle stays empty too.
-    const emptyNow = !q.unlimited && q.remaining <= 0 && m.daily.some((d) => d.exhausted);
+    // Exclusive end: the reset's calendar date (UTC, the cycle is a UTC month)
+    // as a local day. startOfDay(local reset) would drop the last cycle day
+    // west of UTC, where 1 Dec 00:00Z is still 30 Nov.
+    const r = new Date(q.resetDate);
+    const resetDay = new Date(r.getUTCFullYear(), r.getUTCMonth(), r.getUTCDate());
+    // Once the allowance is empty, the rest of the cycle stays empty too
+    // (also on the day it ran out, when no past bucket is `exhausted` yet).
+    const emptyNow = !q.unlimited && q.entitlement > 0 && q.remaining <= 0;
     for (let d = new Date(last.getFullYear(), last.getMonth(), last.getDate() + 1); d < resetDay && days.length < 42; d.setDate(d.getDate() + 1)) {
-      const wk = d.getDay() === 0 || d.getDay() === 6;
-      days.push({ date: '', used: 0, weekend: wk, estimated: false, exhausted: emptyNow, day: new Date(d), future: true });
+      days.push({ date: '', used: 0, offDay: !workDays.includes(d.getDay()), estimated: false, exhausted: emptyNow, day: new Date(d), future: true });
     }
     const budget = !q.unlimited && f ? f.dailyBudget : 0;
     const todayIdx = m.daily.length - 1;
@@ -462,8 +609,11 @@
     const plotH = H - top - bottom;
     const n = days.length;
     const col = w / n;
-    const bw = Math.max(2, Math.min(18, col * 0.64));
+    // Whole-pixel geometry (the SVG is drawn 1:1 at the measured width), so edges stay crisp.
+    const edge = (i) => Math.round(i * col);
+    const bw = Math.max(2, Math.min(18, Math.round(col * 0.64)));
     const y = (v) => top + plotH - (v / yMax) * plotH;
+    const barH = (v) => Math.max(2, Math.round(base - y(v)));
     const base = top + plotH;
 
     let shade = '';
@@ -472,35 +622,37 @@
     let labels = '';
     const fullFmt = { weekday: 'short', day: 'numeric', month: 'short' };
     days.forEach((d, i) => {
-      const x0 = i * col;
-      const cx = x0 + col / 2;
-      if (d.weekend) {
-        shade += `<rect class="c-weekend" x="${x0.toFixed(2)}" y="${top}" width="${col.toFixed(2)}" height="${plotH}"/>`;
+      const x0 = edge(i);
+      const cw = edge(i + 1) - x0;
+      const cx = x0 + cw / 2;
+      const bx = Math.round(cx - bw / 2);
+      if (d.offDay) {
+        shade += `<rect class="c-off" x="${x0}" y="${top}" width="${cw}" height="${plotH}"/>`;
       }
       if (d.exhausted) {
-        shade += `<rect class="c-empty" x="${x0.toFixed(2)}" y="${top}" width="${col.toFixed(2)}" height="${plotH}"/>`;
+        shade += `<rect class="c-empty" x="${x0}" y="${top}" width="${cw}" height="${plotH}"/>`;
       }
       let tip;
       if (d.future) {
-        const b = d.weekend && !settings.countWeekends ? 0 : budget;
+        const b = d.offDay ? 0 : budget;
         if (b > 0) {
-          const h = Math.max(2, base - y(b));
-          bars += `<rect class="c-ghost" x="${(cx - bw / 2).toFixed(2)}" y="${(base - h).toFixed(2)}" width="${bw.toFixed(2)}" height="${h.toFixed(2)}" rx="2"/>`;
+          const h = barH(b);
+          bars += `<rect class="c-ghost" x="${bx + 0.5}" y="${base - h + 0.5}" width="${bw - 1}" height="${h - 1}" rx="2"/>`;
         }
         tip = d.exhausted ? `${fmtDate(d.day, fullFmt)} · ${raw('emptyNote')}` : `${fmtDate(d.day, fullFmt)} · ${raw('dailyBudget')}: ${fmt(b)}`;
       } else {
-        const h = d.used > 0 ? Math.max(2, base - y(d.used)) : 0;
-        const cls = ['c-bar', i === todayIdx ? 'today' : '', d.weekend ? 'weekend' : '', d.estimated ? 'est' : '']
+        const h = d.used > 0 ? barH(d.used) : 0;
+        const cls = ['c-bar', i === todayIdx ? 'today' : '', d.offDay ? 'off' : '', d.estimated ? 'est' : '']
           .filter(Boolean)
           .join(' ');
         if (h > 0) {
-          bars += `<rect class="${cls}" x="${(cx - bw / 2).toFixed(2)}" y="${(base - h).toFixed(2)}" width="${bw.toFixed(2)}" height="${h.toFixed(2)}" rx="2"/>`;
+          bars += `<rect class="${cls}" x="${bx}" y="${base - h}" width="${bw}" height="${h}" rx="2"/>`;
         } else {
-          bars += `<rect class="c-zero" x="${(cx - bw / 2).toFixed(2)}" y="${base - 1.5}" width="${bw.toFixed(2)}" height="1.5" rx=".75"/>`;
+          bars += `<rect class="c-zero" x="${bx}" y="${base - 2}" width="${bw}" height="2" rx="1"/>`;
         }
         const notes = [
           i === todayIdx ? raw('legendToday') : '',
-          d.weekend ? raw('weekendNote') : '',
+          d.offDay ? raw('offDayNote') : '',
           d.estimated ? raw('estimatedNote') : '',
           d.exhausted ? raw('emptyNote') : '',
         ]
@@ -508,25 +660,25 @@
           .join(', ');
         tip = `${fmtDate(d.day, fullFmt)}: ${fmt(d.used)} ${q.unitLabel}${notes ? ` (${notes})` : ''}`;
       }
-      hits += `<rect class="c-hit" x="${x0.toFixed(2)}" y="0" width="${col.toFixed(2)}" height="${H}"><title>${esc(tip)}</title></rect>`;
+      hits += `<rect class="c-hit" x="${x0}" y="0" width="${cw}" height="${H}"><title>${esc(tip)}</title></rect>`;
 
       const isToday = i === todayIdx;
       const minGap = Math.ceil(18 / col);
       const regular = i % 7 === 0 && Math.abs(i - todayIdx) >= minGap && n - 1 - i >= Math.min(minGap, 2);
       if (isToday || regular) {
         const anchor = i === 0 ? 'start' : i === n - 1 ? 'end' : 'middle';
-        const lx = i === 0 ? x0 + 1 : i === n - 1 ? x0 + col - 1 : cx;
-        labels += `<text class="c-label ${isToday ? 'today' : ''}" x="${lx.toFixed(2)}" y="${H - 4}" text-anchor="${anchor}">${d.day.getDate()}</text>`;
+        const lx = i === 0 ? x0 + 1 : i === n - 1 ? x0 + cw - 1 : Math.round(cx);
+        labels += `<text class="c-label ${isToday ? 'today' : ''}" x="${lx}" y="${H - 4}" text-anchor="${anchor}">${d.day.getDate()}</text>`;
       }
     });
 
     let plan = '';
     if (!q.unlimited && m.planPerDay > 0) {
-      const py = y(m.planPerDay).toFixed(2);
+      const py = Math.round(y(m.planPerDay)) + 0.5;
       plan = `<line class="c-plan" x1="0" x2="${w}" y1="${py}" y2="${py}"><title>${esc(raw('legendPlan'))}: ${esc(fmt(m.planPerDay))}</title></line>`;
     }
-    const todayX = todayIdx * col + col / 2;
-    const now = `<line class="c-now" x1="${todayX.toFixed(2)}" x2="${todayX.toFixed(2)}" y1="${top}" y2="${base}"/>`;
+    const todayX = Math.round((edge(todayIdx) + edge(todayIdx + 1)) / 2) + 0.5;
+    const now = `<line class="c-now" x1="${todayX}" x2="${todayX}" y1="${top}" y2="${base}"/>`;
 
     host.innerHTML = `<svg class="c-svg" width="${w}" height="${H}" viewBox="0 0 ${w} ${H}" focusable="false">
       <defs><pattern id="c-hatch" patternUnits="userSpaceOnUse" width="4" height="4" patternTransform="rotate(45)">
@@ -568,19 +720,23 @@
       <div class="tips-head"><h2 id="tips-now-title">${t('tipsNow')}</h2>${ctx}</div>${body}</section>`;
   }
 
-  /** Tips tab: what btw is and which model answers. */
+  /** Translated sentence with {0} rendered as code (e.g. "/btw"). */
+  function withCode(id, code) {
+    return t(id, '\u0000').replace('\u0000', `<code>${esc(code)}</code>`);
+  }
+
+  /** Tips tab: what btw is (shortcut window first, /btw in the chat second). */
   function btwCard() {
-    const free = model.settings.btwModel === 'included';
+    const keys = /Mac/i.test(navigator.platform || '') ? '⌥⇧⌘B' : 'Ctrl+Alt+Shift+B';
     return `<section class="card btw-card" aria-labelledby="btw-title">
-      <div class="card-head"><h2 id="btw-title">${icon.aside}${t('btwTitle')}</h2>${free ? '<span class="badge badge-good">0×</span>' : ''}</div>
-      <p class="btw-text">${t('btwText')}</p>
-      <p class="btw-text muted">${t(free ? 'btwModelInfoFree' : 'btwModelInfoChat')}</p>
+      <div class="card-head"><h2 id="btw-title">${icon.aside}${t('btwTitle')}</h2></div>
+      <p class="btw-text">${withCode('btwText', keys)}</p>
       <button class="btn primary" data-cmd="btw" data-k="btw-ask">${icon.aside}${t('askBtw')}</button></section>`;
   }
 
   /** Slim pointer to btw on the overview. */
   function btwStrip() {
-    return `<nav class="strips" aria-label="${t('btwGroup')}"><button class="strip" data-cmd="btw" data-k="strip-btw"><span class="strip-icon">${icon.aside}</span>
+    return `<nav class="strips" aria-label="${t('askBtw')}"><button class="strip" data-cmd="btw" data-k="strip-btw"><span class="strip-icon">${icon.aside}</span>
       <span class="strip-text"><strong>${t('askBtw')}</strong><span>${t('btwStrip')}</span></span>${icon.chevron}</button></nav>`;
   }
 
@@ -623,32 +779,98 @@
     return (model.quota && model.quota.unitLabel) || '';
   }
 
+  /** Ticket id as a chip; a link when the extension resolved a ticket URL. */
+  function ticketChip(id, url) {
+    if (!id) {
+      return '';
+    }
+    return url && /^https?:\/\//i.test(url)
+      ? `<a class="ticket" href="${esc(url)}" title="${esc(url)}">${icon.tag}<span>${esc(id)}</span></a>`
+      : `<span class="ticket">${icon.tag}<span>${esc(id)}</span></span>`;
+  }
+
+  /** Item title plus ticket chip; when the title is the ticket id, the title itself becomes the link. */
+  function titleWithTicket(cls, title, ticket, url) {
+    const link = url && /^https?:\/\//i.test(url);
+    if (ticket && title === ticket) {
+      return link
+        ? `<a class="${cls} ticket-title" href="${esc(url)}" title="${esc(url)}">${esc(title)}</a>`
+        : `<span class="${cls}">${esc(title)}</span>`;
+    }
+    return `<span class="${cls}" title="${esc(title)}">${esc(title)}</span>${ticketChip(ticket, url)}`;
+  }
+
+  const KIND_ICON = { ticket: 'tag', commit: 'commit', manual: 'flag', legacy: 'branch' };
+
+  /** History: what is being worked on right now. */
+  function currentCard() {
+    const a = model.activity || { enabled: false, items: [] };
+    const c = a.current;
+    let body;
+    if (!a.enabled) {
+      body = `<div class="empty-inline"><p><strong>${t('activityOffTitle')}</strong></p><p class="muted">${t('activityOffText')}</p>
+        <button class="btn primary small" data-action="enableActivity" data-k="act-on">${t('turnOn')}</button></div>`;
+    } else if (!c) {
+      body = `<div class="now-empty"><p class="muted">${t('nothingInProgress')}</p>
+        <button class="btn secondary small" data-cmd="startTask" data-k="task-start">${icon.plus}${t('startTask')}</button></div>`;
+    } else {
+      const where = esc(c.branch || c.repo || '');
+      const action = c.manual
+        ? `<button class="btn primary small" data-cmd="finishTask" data-k="task-finish">${icon.check}${t('finishTask')}</button>`
+        : `<button class="link subtle" data-cmd="startTask" data-k="task-start">${icon.plus}${t('startTask')}</button>`;
+      body = `<div class="now">
+        <div class="now-main"><div class="now-title">${titleWithTicket('now-name', c.title, c.ticket, c.ticketUrl)}</div>
+          ${where ? `<div class="act-date" title="${esc([c.repo, c.branch].filter(Boolean).join(' · '))}">${icon.branch}<span>${where}</span></div>` : ''}</div>
+        <div class="act-nums"><span class="act-time">${esc(duration(c.activeMinutes))}</span><span class="act-used">${esc(fmt(c.used))} ${esc(unit())}</span></div></div>
+        <div class="now-foot">${action}</div>`;
+    }
+    const live = c && a.enabled ? `<span class="badge badge-live"><span class="live-dot"></span>${t('activeNow')}</span>` : '';
+    return `<section class="card now-card" aria-labelledby="now-title">
+      <div class="card-head"><h2 id="now-title">${icon.history}${t('nowWorking')}</h2>${live}</div>${body}</section>`;
+  }
+
+  /** History: finished work items, newest first. */
   function activityCard() {
     const a = model.activity || { enabled: false, items: [] };
     const items = a.items || [];
+    if (!a.enabled && items.length === 0) {
+      return '';
+    }
     const clear =
       items.length > 0 ? `<button class="link subtle" data-cmd="clearActivity" data-k="act-clear">${icon.trash}${t('clear')}</button>` : '';
     let body;
-    if (!a.enabled && items.length === 0) {
-      body = `<div class="empty-inline"><p><strong>${t('activityOffTitle')}</strong></p><p class="muted">${t('activityOffText')}</p>
-        <button class="btn primary small" data-action="enableActivity" data-k="act-on">${t('turnOn')}</button></div>`;
-    } else if (items.length === 0) {
-      body = `<div class="empty-inline"><p><strong>${t('activityEmpty')}</strong></p><p class="muted">${t('activityEmptyText')}</p></div>`;
+    if (items.length === 0) {
+      body = `<p class="muted small">${t('activityEmptyText')}</p>`;
     } else {
       const multiRepo = new Set(items.map((x) => x.repo)).size > 1;
       body = `<ul class="act-list">${items
-        .map(
-          (x) => `<li class="act ${x.active ? 'is-active' : ''}">
+        .map((x) => {
+          const details = (x.details || []).filter((d) => d && d !== x.title);
+          const shown = details.slice(0, 3);
+          const more = details.length - shown.length;
+          const meta = [
+            multiRepo ? esc(x.repo) : '',
+            esc(dateRange(x.start, x.end)),
+            x.commits > 0 ? (x.commits === 1 ? t('commitsOne') : t('commitsMany', fmt(x.commits))) : '',
+          ]
+            .filter(Boolean)
+            .join(' · ');
+          const kindIcon = icon[KIND_ICON[x.kind] || 'branch'];
+          return `<li class="act">
           <div class="act-main">
-            <div class="act-title"><span class="act-name" title="${esc(x.title)}">${esc(x.title)}</span>${
-              x.active ? `<span class="badge badge-live"><span class="live-dot"></span>${t('activeNow')}</span>` : ''
-            }</div>
-            ${x.detail ? `<div class="act-detail" title="${esc(x.detail)}">${esc(x.detail)}</div>` : ''}
-            <div class="act-date">${multiRepo ? `${esc(x.repo)} · ` : ''}${esc(dateRange(x.start, x.end))}</div>
+            <div class="act-title"><span class="act-kind" title="${t(`kind_${x.kind}`)}">${kindIcon}</span>${titleWithTicket('act-name', x.title, x.ticket, x.ticketUrl)}</div>
+            ${
+              shown.length
+                ? `<ul class="act-details">${shown.map((d) => `<li title="${esc(d)}">${esc(d)}</li>`).join('')}${
+                    more > 0 ? `<li class="more">${t('moreDetails', fmt(more))}</li>` : ''
+                  }</ul>`
+                : ''
+            }
+            <div class="act-date">${meta}</div>
           </div>
           <div class="act-nums"><span class="act-time">${esc(duration(x.activeMinutes))}</span><span class="act-used">${esc(fmt(x.used))} ${esc(unit())}</span></div>
-        </li>`,
-        )
+        </li>`;
+        })
         .join('')}</ul>`;
       if (!a.enabled) {
         body += `<div class="act-off muted">${t('activityPaused')} <button class="link" data-action="enableActivity" data-k="act-on2">${t('turnOn')}</button></div>`;
@@ -879,6 +1101,32 @@
     )}</div>`;
   }
 
+  /** Monday-first weekday numbers (0 = Sunday … 6 = Saturday). */
+  const WEEK = [1, 2, 3, 4, 5, 6, 0];
+
+  function weekdayName(n, style) {
+    // 2024-01-07 was a Sunday, so day 7 + n is weekday n.
+    const d = new Date(2024, 0, 7 + n);
+    return safe(() => d.toLocaleDateString(loc(), { weekday: style })) || String(n);
+  }
+
+  /** Work-day picker: the daily budget is spread over these days only. */
+  function workDaysField() {
+    const days = model.settings.workDays || [1, 2, 3, 4, 5];
+    const n = days.length;
+    const chips = WEEK.map((d) => {
+      const on = days.includes(d);
+      return `<button class="daychip" aria-pressed="${on}" data-action="toggleDay" data-value="${d}" data-k="day-${d}" title="${esc(
+        weekdayName(d, 'long'),
+      )}" aria-label="${esc(weekdayName(d, 'long'))}" ${on && n === 1 ? 'aria-disabled="true"' : ''}>${esc(weekdayName(d, 'short'))}</button>`;
+    }).join('');
+    return `<div class="field"><div class="field-top"><span class="field-label" id="lbl-workdays">${t('workDays')}</span><span class="field-side">${
+      n === 1 ? t('daysPerWeekOne') : t('daysPerWeek', fmt(n))
+    }</span></div>
+      <div class="daychips" role="group" aria-labelledby="lbl-workdays">${chips}</div>
+      <span class="row-hint">${t('workDaysHint')}</span></div>`;
+  }
+
   function settingsPanel() {
     const s = model.settings;
     const thresholds = (s.thresholds || []).slice().sort((a, b) => a - b);
@@ -924,13 +1172,13 @@
         ],
         'lbl-display',
       )}</div>
-      <div class="field"><span class="field-label" id="lbl-sbicon">${t('statusBarIcon')}</span>${segmented(
+      <div class="field"><span class="field-label" id="lbl-sbicon">${t('widgetStyle')}</span>${segmented(
         'statusBarIcon',
         s.statusBarIcon,
         ['gauge', 'battery', 'ring', 'bars', 'none'].map((v) => [v, t(`icon_${v}`), glyph(v, lvl)]),
         'lbl-sbicon',
         'seg-glyphs',
-      )}</div>
+      )}<span class="row-hint">${t('widgetStyleHint')}</span></div>
       <div class="field"><span class="field-label" id="lbl-sbcolor">${t('statusBarColor')}</span>${swatches('statusBarColor', s.statusBarColor, 'lbl-sbcolor')}</div>
       ${
         // CLion: the IDE decides where status bar widgets go, so there is no position setting.
@@ -962,7 +1210,7 @@
     const budget = group(
       icon.target,
       t('budgetGroup'),
-      `${row('countWeekends', s.countWeekends, t('countWeekends'), t('countWeekendsHint'))}
+      `${workDaysField()}
       <div class="row"><div class="row-text"><label class="row-label" for="reserve">${t('reserve')}</label><span class="row-hint">${t('reserveHint')}</span></div>
         <input class="num" id="reserve" type="number" min="0" step="1" inputmode="numeric" value="${esc(s.reserve)}" data-k="reserve"></div>`,
     );
@@ -996,53 +1244,6 @@
       hasCopilot ? t('freeHint') : '',
     );
 
-    const modelChips = (s.preferredModels || [])
-      .map(
-        (m) =>
-          `<span class="tchip tchip-text">${esc(m)}<button class="tchip-x" data-action="removeModel" data-value="${esc(m)}" data-k="pm-${esc(m)}" title="${t(
-            'removeModel',
-            m,
-          )}" aria-label="${t('removeModel', m)}">${icon.close}</button></span>`,
-      )
-      .join('');
-    const addModel = addingModel
-      ? `<span class="tchip tchip-input tchip-input-text"><input type="text" spellcheck="false" autocomplete="off" data-k="model-new" id="model-new" aria-label="${t(
-          'addModel',
-        )}" placeholder="gpt-4.1"></span>`
-      : `<button class="tchip tchip-add" data-action="addModel" data-k="model-add" title="${t('addModel')}" aria-label="${t('addModel')}">${icon.plus}</button>`;
-    const freeModels = s.btwModel === 'included';
-    const chat = group(
-      icon.aside,
-      t('btwGroup'),
-      `<div class="field"><span class="field-label" id="lbl-btwmodel">${t('btwModel')}</span>${segmented(
-        'btwModel',
-        freeModels ? 'included' : 'chat',
-        [
-          ['chat', t('btwModelChat')],
-          ['included', t('btwModelFree')],
-        ],
-        'lbl-btwmodel',
-      )}<span class="row-hint">${t(freeModels ? 'btwModelInfoFree' : 'btwModelInfoChat')}</span></div>
-      <div class="field"><span class="field-label" id="lbl-btwopen">${t('btwOpenIn')}</span>${segmented(
-        'btwOpenIn',
-        s.btwOpenIn === 'window' ? 'window' : 'side',
-        [
-          ['side', t('btwOpenSide')],
-          ['window', t('btwOpenWindow')],
-        ],
-        'lbl-btwopen',
-      )}</div>
-      ${
-        freeModels
-          ? `<div class="field"><span class="field-label" id="lbl-models">${t('preferredModels')}<span class="field-hint"> · ${t(
-              'preferredModelsHint',
-            )}</span></span><div class="chips" role="group" aria-labelledby="lbl-models">${modelChips}${addModel}</div></div>`
-          : ''
-      }
-      ${row('btwIncludeChat', s.btwIncludeChat, t('btwIncludeChat'))}
-      <div class="btn-row"><button class="btn secondary small" data-cmd="btw" data-k="set-btw">${icon.aside}${t('askBtw')}</button></div>`,
-    );
-
     const tokenRow = `<div class="row"><div class="row-text"><span class="row-label">${t('billingToken')}</span><span class="row-hint">${
       s.billingTokenSet ? `${icon.check}${t('tokenStored')}` : t('billingTokenHint')
     }</span></div>${
@@ -1050,12 +1251,22 @@
         ? `<button class="link subtle" data-cmd="clearBillingToken" data-k="tok-rm2">${t('removeToken')}</button>`
         : `<button class="btn secondary small" data-cmd="configureBillingToken" data-k="tok-add2">${t('addToken')}</button>`
     }</div>`;
+    const activitySettings = group(
+      icon.branch,
+      t('activity'),
+      `${row('activityTracking', s.activityTracking, t('activityTracking'), t('activityTrackingHint'))}
+      <div class="field"><label class="field-label" for="ticket-url">${t('ticketUrl')}</label>
+        <input class="text" id="ticket-url" type="url" spellcheck="false" autocomplete="off" data-k="ticket-url" value="${esc(
+          s.ticketUrl || '',
+        )}" placeholder="https://jira.example.com/browse/{id}">
+        <span class="row-hint">${t('ticketUrlHint')}</span></div>`,
+    );
+
     const account = group(
       icon.account,
       t('accountGroup'),
       `${providerControl()}
       ${tokenRow}
-      ${row('activityTracking', s.activityTracking, t('activityTracking'), t('activityTrackingHint'))}
       <div class="field"><label class="field-label" for="api-url">${t('apiUrl')}</label>
         <input class="text" id="api-url" type="url" spellcheck="false" autocomplete="off" data-k="api-url" value="${esc(s.apiUrl || '')}" placeholder="${t(
           'apiUrlPlaceholder',
@@ -1067,7 +1278,7 @@
       </div>`,
     );
 
-    return `<div class="grid">${display}${appearance}${budget}${warnings}${copilot}${chat}${account}</div>`;
+    return `<div class="grid">${display}${appearance}${budget}${warnings}${copilot}${activitySettings}${account}</div>`;
   }
 
   // ---------------------------------------------------------------- accent
@@ -1143,7 +1354,7 @@
     const labels = { overview: t('tabOverview'), history: t('tabHistory'), tips: t('tabTips'), settings: t('tabSettings') };
     return `<div class="tabs" role="tablist" aria-label="${t('title')}">${TABS.map((id) => {
       const on = id === ui.tab;
-      return `<button class="tab" role="tab" id="tab-${id}" aria-selected="${on}" aria-controls="panel" tabindex="${on ? 0 : -1}" data-tab="${id}" data-k="tab-${id}">${labels[id]}</button>`;
+      return `<button class="tab" role="tab" id="tab-${id}" aria-selected="${on}" aria-controls="panel-${id}" tabindex="${on ? 0 : -1}" data-tab="${id}" data-k="tab-${id}">${labels[id]}</button>`;
     }).join('')}</div>`;
   }
 
@@ -1155,7 +1366,7 @@
   }
 
   function historyPanel() {
-    return `<div class="grid">${activityCard()}${reviewCard()}${modelsCard()}</div>`;
+    return `<div class="grid">${currentCard()}${activityCard()}${reviewCard()}${modelsCard()}</div>`;
   }
 
   function tipsPanel() {
@@ -1163,8 +1374,8 @@
       <div class="tip-foot"><button class="link subtle" data-cmd="openWalkthrough" data-k="guide">${icon.book}${t('openGuide')}</button></div>`;
   }
 
-  function panel() {
-    switch (ui.tab) {
+  function panel(id) {
+    switch (id) {
       case 'history':
         return historyPanel();
       case 'tips':
@@ -1243,8 +1454,11 @@
     if (model.state === 'loading') {
       html = skeleton();
     } else if (model.state === 'ok' && model.quota) {
-      html = `${header()}${staleBanner()}${tabsBar()}
-        <div class="panel panel-${ui.tab}" id="panel" role="tabpanel" aria-labelledby="tab-${ui.tab}" tabindex="0">${panel()}</div>`;
+      // All panels exist; only the active one is filled. Others fill lazily when shown.
+      html = `${header()}${staleBanner()}${tabsBar()}<div class="panels">${TABS.map(
+        (id) =>
+          `<div class="panel panel-${id}" id="panel-${id}" role="tabpanel" aria-labelledby="tab-${id}" tabindex="0"${id === ui.tab ? '' : ' hidden'}></div>`,
+      ).join('')}</div>`;
     } else {
       html = `<div class="state-wrap">${emptyState(model.state === 'ok' ? 'error' : model.state)}</div>`;
     }
@@ -1253,15 +1467,14 @@
     app.classList.toggle('intro', intro);
     app.setAttribute('aria-busy', String(model.state === 'loading'));
     app.innerHTML = html;
+    rev++;
     applyAccent();
-    applyGeometry();
-    drawChart();
-    observeChart();
-    if (model.state === 'ok') {
-      if (introPending) {
-        introPending = false;
-        setTimeout(() => app.classList.remove('intro'), 1400);
-      }
+    fillPanel(ui.tab);
+    applyGeometry(app);
+    if (model.state === 'ok' && introPending) {
+      introPending = false;
+      persist();
+      setTimeout(() => app.classList.remove('intro'), 1400);
     }
 
     if (key) {
@@ -1274,11 +1487,8 @@
         }
       }
     }
-    for (const [on, id] of [
-      [addingThreshold, 'th-new'],
-      [addingModel, 'model-new'],
-    ]) {
-      const inp = on ? /** @type {HTMLInputElement | null} */ (document.getElementById(id)) : null;
+    if (addingThreshold) {
+      const inp = /** @type {HTMLInputElement | null} */ (document.getElementById('th-new'));
       if (inp && document.activeElement !== inp) {
         inp.focus();
       }
@@ -1286,27 +1496,39 @@
     window.scrollTo(0, scrollY);
   }
 
+  /** Renders a panel's content if it is out of date. */
+  function fillPanel(id) {
+    const el = document.getElementById(`panel-${id}`);
+    if (!el || panelRev[id] === rev) {
+      return;
+    }
+    el.innerHTML = panel(id);
+    panelRev[id] = rev;
+    applyGeometry(el);
+    if (id === 'overview') {
+      drawChart();
+      observeChart();
+    }
+  }
+
   function reducedMotion() {
     return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   }
 
   /** CSP forbids inline style attributes; set geometry through the CSSOM instead. */
-  function applyGeometry() {
-    app.querySelectorAll('[data-w]').forEach((el) => {
+  function applyGeometry(root) {
+    root.querySelectorAll('[data-w]').forEach((el) => {
       /** @type {HTMLElement} */ (el).style.width = `${clamp(Number(el.getAttribute('data-w')) || 0, 0, 100)}%`;
     });
-    app.querySelectorAll('[data-l]').forEach((el) => {
-      /** @type {HTMLElement} */ (el).style.left = `${clamp(Number(el.getAttribute('data-l')) || 0, 0, 100)}%`;
-    });
-    app.querySelectorAll('.g-fill').forEach((el) => {
+    root.querySelectorAll('.g-fill').forEach((el) => {
       const e = /** @type {SVGElement} */ (/** @type {unknown} */ (el));
       e.style.setProperty('--f', el.getAttribute('data-f'));
       e.style.setProperty('--d', `${Number(el.getAttribute('data-seg')) * 140}ms`);
     });
-    app.querySelectorAll('[data-bg]').forEach((el) => {
+    root.querySelectorAll('[data-bg]').forEach((el) => {
       /** @type {HTMLElement} */ (el).style.background = el.getAttribute('data-bg') || '';
     });
-    app.querySelectorAll('[data-fg]').forEach((el) => {
+    root.querySelectorAll('[data-fg]').forEach((el) => {
       /** @type {HTMLElement} */ (el).style.color = el.getAttribute('data-fg') || '';
     });
   }
@@ -1320,7 +1542,8 @@
       return;
     }
     chartObserver = new ResizeObserver(() => {
-      if (Math.abs(Math.floor(host.clientWidth) - chartWidth) >= 2) {
+      // Hidden (other tab): keep the drawing; it is redrawn when shown at a new width.
+      if (host.clientWidth > 0 && Math.abs(Math.floor(host.clientWidth) - chartWidth) >= 2) {
         drawChart();
       }
     });
@@ -1367,24 +1590,9 @@
     }
   }
 
-  function commitModel(input) {
-    const v = input.value.trim();
-    addingModel = false;
-    const list = model.settings.preferredModels || [];
-    if (v && !list.includes(v)) {
-      setSetting('preferredModels', list.concat(v));
-    } else {
-      render();
-    }
-    focusKey('model-add');
-  }
+  /** Text inputs committed on blur/Enter: element id → setting key. */
+  const TEXT_SETTINGS = { 'api-url': 'apiUrl', 'ticket-url': 'ticketUrl' };
 
-  function focusKey(k) {
-    const el = app.querySelector(`[data-k="${k}"]`);
-    if (el) {
-      /** @type {HTMLElement} */ (el).focus();
-    }
-  }
 
   app.addEventListener('click', (ev) => {
     const target = /** @type {HTMLElement} */ (ev.target);
@@ -1399,6 +1607,14 @@
     }
     const cmd = el.getAttribute('data-cmd');
     if (cmd) {
+      if (cmd === 'refresh') {
+        if (refreshPending || model.refreshing) {
+          return;
+        }
+        // Instant feedback: spin every refresh button right away.
+        refreshPending = true;
+        document.querySelectorAll('[data-cmd="refresh"]').forEach((b) => b.classList.add('spinning'));
+      }
       post({ type: 'command', command: cmd });
       return;
     }
@@ -1424,17 +1640,17 @@
         addingThreshold = true;
         render();
         break;
-      case 'addModel':
-        addingModel = true;
-        render();
-        break;
-      case 'removeModel': {
-        const v = el.getAttribute('data-value');
-        setSetting(
-          'preferredModels',
-          (model.settings.preferredModels || []).filter((x) => x !== v),
-        );
-        focusKey('model-add');
+      case 'toggleDay': {
+        const d = Number(el.getAttribute('data-value'));
+        const cur = model.settings.workDays || [1, 2, 3, 4, 5];
+        const next = cur.includes(d) ? cur.filter((x) => x !== d) : cur.concat(d);
+        // At least one work day must stay selected.
+        if (next.length > 0) {
+          setSetting(
+            'workDays',
+            next.slice().sort((a, b) => a - b),
+          );
+        }
         break;
       }
       case 'removeThreshold': {
@@ -1457,13 +1673,25 @@
       return;
     }
     const changed = id !== ui.tab;
-    ui.tab = id;
-    addingThreshold = false;
-    addingModel = false;
-    persist();
     if (changed) {
-      render();
-      window.scrollTo(0, 0);
+      // Switch without re-rendering: toggle the panels, fill the target only if stale.
+      ui.scroll[ui.tab] = window.scrollY;
+      if (addingThreshold) {
+        addingThreshold = false;
+        panelRev.settings = -1;
+      }
+      ui.tab = id;
+      app.querySelectorAll('[role="tab"]').forEach((b) => {
+        const on = b.getAttribute('data-tab') === id;
+        b.setAttribute('aria-selected', String(on));
+        b.setAttribute('tabindex', on ? '0' : '-1');
+      });
+      app.querySelectorAll('[role="tabpanel"]').forEach((p) => {
+        /** @type {HTMLElement} */ (p).hidden = p.id !== `panel-${id}`;
+      });
+      fillPanel(id);
+      window.scrollTo(0, ui.scroll[id] || 0);
+      persist();
     }
     if (focus) {
       const el = /** @type {HTMLElement | null} */ (app.querySelector(`[data-tab="${id}"]`));
@@ -1487,11 +1715,12 @@
       }
       return;
     }
-    if (el.id === 'api-url') {
+    const textKey = TEXT_SETTINGS[el.id];
+    if (textKey) {
       const v = el.value.trim();
       el.value = v;
-      if (v !== (model.settings.apiUrl || '')) {
-        setSetting('apiUrl', v);
+      if (v !== (model.settings[textKey] || '')) {
+        setSetting(textKey, v);
       }
       return;
     }
@@ -1521,24 +1750,12 @@
       }
       return;
     }
-    if (el.id === 'model-new') {
-      if (ev.key === 'Enter') {
-        ev.preventDefault();
-        commitModel(el);
-      } else if (ev.key === 'Escape') {
-        ev.preventDefault();
-        addingModel = false;
-        render();
-        focusKey('model-add');
-      }
-      return;
-    }
-    if ((el.id === 'reserve' || el.id === 'api-url') && ev.key === 'Enter') {
+    if ((el.id === 'reserve' || TEXT_SETTINGS[el.id]) && ev.key === 'Enter') {
       el.blur();
       return;
     }
-    if (el.id === 'api-url' && ev.key === 'Escape') {
-      /** @type {HTMLInputElement} */ (el).value = model.settings.apiUrl || '';
+    if (TEXT_SETTINGS[el.id] && ev.key === 'Escape') {
+      /** @type {HTMLInputElement} */ (el).value = model.settings[TEXT_SETTINGS[el.id]] || '';
       el.blur();
       return;
     }
@@ -1579,8 +1796,6 @@
       const el = /** @type {HTMLElement} */ (ev.target);
       if (el && el.id === 'th-new' && addingThreshold) {
         commitThreshold(el);
-      } else if (el && el.id === 'model-new' && addingModel) {
-        commitModel(el);
       }
     },
     true,
@@ -1589,9 +1804,28 @@
   window.addEventListener('message', (ev) => {
     const msg = ev.data;
     if (msg && msg.type === 'model' && msg.model) {
+      if (msg.model.state === 'loading' && model && model.state === 'ok') {
+        return; // keep showing the last data instead of flashing the skeleton
+      }
+      const finished = (refreshPending || (model && model.refreshing)) && !msg.model.refreshing;
+      const json = JSON.stringify(msg.model);
+      const same = json === lastJson;
+      lastJson = json;
       model = msg.model;
+      if (msg.model.refreshing) {
+        refreshPending = false; // the extension took over showing progress
+      }
+      if (finished) {
+        refreshPending = false;
+        refreshedFlashUntil = Date.now() + 2500;
+        setTimeout(render, 2600);
+      }
+      if (same && !finished) {
+        return; // nothing changed: no re-render, no flicker
+      }
       nfCache.clear();
       render();
+      persist();
     } else if (msg && msg.type === 'selectTab' && typeof msg.tab === 'string') {
       // CLion: "Show saving tips" and notifications open a specific tab.
       selectTab(msg.tab, false);
@@ -1606,5 +1840,19 @@
     }
   }, 30000);
 
+  if (model === null && saved.model) {
+    // Re-created webview: show the last model right away, then apply the fresh one.
+    model = saved.model;
+    lastJson = JSON.stringify(model);
+    try {
+      render();
+      window.scrollTo(0, ui.scroll[ui.tab] || 0);
+    } catch {
+      // A cached model from an older version: wait for the fresh one.
+      model = null;
+      lastJson = '';
+      app.innerHTML = '';
+    }
+  }
   post({ type: 'ready' });
 })();

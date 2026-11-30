@@ -10,11 +10,10 @@ import com.intellij.ui.dsl.builder.bindItem
 import com.intellij.ui.dsl.builder.bindSelected
 import com.intellij.ui.dsl.builder.bindText
 import com.intellij.ui.dsl.builder.panel
-import com.intellij.ui.dsl.builder.columns
-import com.intellij.ui.dsl.builder.COLUMNS_MEDIUM
 import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
 import io.github.m313.contingentwatcher.core.Appearance
 import io.github.m313.contingentwatcher.core.Endpoints
+import io.github.m313.contingentwatcher.core.WorkDays
 import io.github.m313.contingentwatcher.l10n.L10n
 import io.github.m313.contingentwatcher.services.BillingService
 import io.github.m313.contingentwatcher.services.ContingentService
@@ -43,8 +42,6 @@ class ContingentConfigurable : BoundConfigurable("Copilot Contingent Watcher") {
             "none" to L10n.t("None"),
         )
         val languages = labelled("auto" to L10n.t("Like the IDE"), "en" to "English", "de" to "Deutsch")
-        val btwModels = labelled("chat" to L10n.t("Chat model"), "included" to L10n.t("Free model"))
-        val btwOpen = labelled("side" to L10n.t("Docked beside the editor"), "window" to L10n.t("Own window"))
         val providers = labelled("auto" to L10n.t("Auto"), "github" to "GitHub.com", "github-enterprise" to L10n.t("Enterprise"))
         val sources = labelled(
             "auto" to L10n.t("Auto (Copilot plugin, IDE account, token)"),
@@ -63,8 +60,9 @@ class ContingentConfigurable : BoundConfigurable("Copilot Contingent Watcher") {
                 row(L10n.t("Status bar shows")) {
                     comboBox(displays.first, textListCellRenderer { displays.second[it] ?: "" }).bindItem({ settings.display }, { s.display = it ?: "remaining" })
                 }
-                row(L10n.t("Status bar icon")) {
+                row(L10n.t("Widget style")) {
                     comboBox(icons.first, textListCellRenderer { icons.second[it] ?: "" }).bindItem({ settings.iconStyle.id }, { s.statusBarIcon = it ?: "gauge" })
+                        .comment(L10n.t("Used for the status bar icon and the overview"))
                 }
                 row(L10n.t("Status bar color")) {
                     textField().bindText({ settings.statusBarColor }, { s.statusBarColor = it.trim().ifEmpty { "auto" } }).comment(colorHint)
@@ -86,7 +84,13 @@ class ContingentConfigurable : BoundConfigurable("Copilot Contingent Watcher") {
                 row { checkBox(L10n.t("Show a saving tip in the status bar tooltip")).bindSelected(s::tipsEnabled) }
             }
             group(L10n.t("Budget")) {
-                row { checkBox(L10n.t("Count weekends")).bindSelected(s::countWeekends).comment(L10n.t("Spread the budget over all days, not only workdays")) }
+                row(L10n.t("Work days")) {
+                    // Monday first; 0 = Sunday … 6 = Saturday as in the forecast.
+                    for (day in listOf(1, 2, 3, 4, 5, 6, 0)) {
+                        val name = java.time.DayOfWeek.of(if (day == 0) 7 else day).getDisplayName(java.time.format.TextStyle.SHORT, L10n.locale)
+                        checkBox(name).bindSelected({ day in settings.workDays }, { on -> setWorkDay(day, on) })
+                    }
+                }.rowComment(L10n.t("Budget is spread over these days only."))
                 row(L10n.t("Reserve")) {
                     intTextField(0..1_000_000).bindIntText(s::reserve).comment(L10n.t("Kept aside and excluded from the daily budget"))
                 }
@@ -104,7 +108,7 @@ class ContingentConfigurable : BoundConfigurable("Copilot Contingent Watcher") {
             }
             group(L10n.t("btw")) {
                 row(L10n.t("Model")) {
-                    comboBox(btwModels.first, textListCellRenderer { btwModels.second[it] ?: "" }).bindItem({ s.btwModel }, { s.btwModel = it ?: "chat" })
+                    comment(L10n.t("Same model as your session; if it can't be detected, the model you chose once."))
                     button(L10n.t("Choose model…")) {
                         com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread {
                             try {
@@ -116,15 +120,6 @@ class ContingentConfigurable : BoundConfigurable("Copilot Contingent Watcher") {
                             }
                         }
                     }
-                }
-                row(L10n.t("Free models")) {
-                    textField().columns(COLUMNS_MEDIUM).bindText(
-                        { settings.preferredModels.joinToString(", ") },
-                        { v -> s.preferredModels = v.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct().toMutableList() },
-                    ).comment(L10n.t("Included model families tried in this order when the model is 'Free model'."))
-                }
-                row(L10n.t("Open btw in")) {
-                    comboBox(btwOpen.first, textListCellRenderer { btwOpen.second[it] ?: "" }).bindItem({ s.btwOpenIn }, { s.btwOpenIn = it ?: "side" })
                 }
                 row { checkBox(L10n.t("Include current chat in btw")).bindSelected(s::btwIncludeChat) }
                 row(L10n.t("Chat sessions folder")) {
@@ -154,7 +149,11 @@ class ContingentConfigurable : BoundConfigurable("Copilot Contingent Watcher") {
                     button(L10n.t("Remove token")) { BillingService.instance.clear() }
                     comment(L10n.t("GitHub token with 'Plan' read permission"))
                 }
-                row { checkBox(L10n.t("Track activity")).bindSelected(s::activityEnabled).comment(L10n.t("Active time per git branch, stored locally")) }
+                row { checkBox(L10n.t("Track activity")).bindSelected(s::activityEnabled).comment(L10n.t("Active time and usage per work item, stored locally")) }
+                row(L10n.t("Ticket link")) {
+                    textField().align(AlignX.FILL).bindText({ s.ticketUrl }, { s.ticketUrl = it.trim() })
+                        .comment(L10n.t("{id} is replaced by the ticket id. Empty = no links.") + " · https://jira.example.com/browse/{id}")
+                }
                 row {
                     button(L10n.t("Show log")) { Ui.showLog(null) }
                     button(L10n.t("Get started")) { Ui.showGettingStarted(null) }
@@ -163,9 +162,15 @@ class ContingentConfigurable : BoundConfigurable("Copilot Contingent Watcher") {
         }
     }
 
+    /** Adds or removes one work day; at least one day always stays selected. */
+    private fun setWorkDay(day: Int, on: Boolean) {
+        val days = settings.workDays.toMutableSet()
+        if (on) days.add(day) else days.remove(day)
+        if (days.isNotEmpty()) s.workDays = days.sorted().map { WorkDays.IDS[it] }.toMutableList()
+    }
+
     override fun apply() {
         super.apply()
         settings.fireChanged()
-        Ui.applyBtwOpenIn()
     }
 }

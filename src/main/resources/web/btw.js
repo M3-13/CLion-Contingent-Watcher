@@ -1,7 +1,5 @@
-// btw answers panel. Plain JS, no build step.
-// Side questions are asked with @btw in Copilot Chat; their answers stream here.
-// Questions can also be typed into the window's own input (never waits for the chat).
-// State lives in the extension (session only); only the draft is kept via setState.
+// btw window: one quick side question about the current Copilot session.
+// Plain JS, no build step. State lives in the extension; only the draft is kept via setState.
 // @ts-check
 (function () {
   'use strict';
@@ -13,13 +11,14 @@
 
   /** @type {Record<string, string>} */
   let S = {};
-  /** @type {any[]} */
-  let cards = [];
+  /** @type {{ title?: string, model?: string, modelNote?: string }} */
+  let header = {};
+  /** @type {any} */
+  let card = null;
   let built = false;
-  /** @type {HTMLElement} */ let list;
-  /** @type {HTMLElement} */ let scroller;
-  /** @type {HTMLElement} */ let live;
+  let frame = 0;
   /** @type {HTMLTextAreaElement} */ let input;
+  /** @type {HTMLElement} */ let live;
 
   const saved = safe(() => vscode.getState()) || {};
   let draft = typeof saved.draft === 'string' ? saved.draft : '';
@@ -36,9 +35,6 @@
   function persist() {
     safe(() => vscode.setState({ draft }));
   }
-  /** @type {Set<string>} */
-  const dirty = new Set();
-  let frame = 0;
 
   /** @param {unknown} s */
   function esc(s) {
@@ -64,6 +60,7 @@
     retry: I('<path d="M13.25 8a5.25 5.25 0 1 1-1.54-3.71"/><path d="M13.25 2.5v3h-3"/>'),
     gear: I('<circle cx="8" cy="8" r="2.25"/><path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M3.6 12.4l1.05-1.05M11.35 4.65l1.05-1.05"/>'),
     model: I('<path d="M8 1.75 13.5 4.9v6.2L8 14.25 2.5 11.1V4.9z"/><path d="M2.75 5 8 8l5.25-3M8 8v6"/>'),
+    close: I('<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>'),
     clear: I('<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.25c.05.7.6 1.25 1.3 1.25h3.2c.7 0 1.25-.55 1.3-1.25l.6-8.25"/>'),
     aside: I('<path d="M2.5 4.5h7M2.5 8h5M2.5 11.5h4"/><path d="M10.5 7.25a2.75 2.75 0 1 1 1.6 2.5L10.5 11z"/>'),
     warn: I('<path d="M8 2.25 14.25 13.5H1.75z"/><path d="M8 6.5v3M8 11.6v.01"/>'),
@@ -202,39 +199,36 @@
   }
 
 
+
   // ---------------------------------------------------------------- rendering
 
-  const busyOf = (c) => c.status === 'thinking' || c.status === 'streaming';
+  const busy = () => !!card && (card.status === 'thinking' || card.status === 'streaming');
 
   function build() {
     built = true;
     app.innerHTML = `
       <header class="top">
-        <span class="top-hint">${t('headerHint')}</span>
-        <button type="button" class="tool" id="clear" title="${t('clearTitle')}">${icon.clear}<span>${t('clear')}</span></button>
+        <span class="tag" aria-hidden="true">btw</span>
+        <span class="title" id="title"></span>
+        <button type="button" class="model" id="model"></button>
+        <button type="button" class="icon-btn" id="close" title="${t('close')}" aria-label="${t('close')}">${icon.close}</button>
       </header>
-      <div class="scroller" id="scroller"><div class="list" id="list"></div></div>
-      <form class="composer" id="composer" novalidate>
+      <form class="ask" id="ask" novalidate>
+        <label class="sr-only" for="input">${t('inputLabel')}</label>
         <div class="box">
-          <label class="sr-only" for="input">${t('inputLabel')}</label>
           <textarea id="input" rows="1" placeholder="${t('placeholder')}" aria-describedby="hint" spellcheck="true"></textarea>
-          <span class="hint" id="hint">${t('hint')}</span>
           <button type="submit" class="send" id="send" title="${t('send')}" aria-label="${t('send')}">${icon.send}</button>
         </div>
+        <span class="sr-only" id="hint">${t('hint')}</span>
       </form>
+      <main class="body" id="body"></main>
       <div class="sr-only" id="live" aria-live="polite"></div>`;
     app.removeAttribute('aria-busy');
-    list = /** @type {HTMLElement} */ (document.getElementById('list'));
-    scroller = /** @type {HTMLElement} */ (document.getElementById('scroller'));
-    live = /** @type {HTMLElement} */ (document.getElementById('live'));
-    list.addEventListener('click', onListClick);
-    document.getElementById('clear')?.addEventListener('click', () => vscode.postMessage({ type: 'clear' }));
-
     input = /** @type {HTMLTextAreaElement} */ (document.getElementById('input'));
+    live = /** @type {HTMLElement} */ (document.getElementById('live'));
     input.value = draft;
     autosize();
-    updateSend();
-    document.getElementById('composer')?.addEventListener('submit', (e) => {
+    document.getElementById('ask')?.addEventListener('submit', (e) => {
       e.preventDefault();
       send();
     });
@@ -242,12 +236,6 @@
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !e.altKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         send();
-      } else if (e.key === 'Escape') {
-        const run = [...cards].reverse().find(busyOf);
-        if (run) {
-          e.preventDefault();
-          vscode.postMessage({ type: 'cancel', id: run.id });
-        }
       }
     });
     input.addEventListener('input', () => {
@@ -256,23 +244,51 @@
       autosize();
       updateSend();
     });
+    document.getElementById('close')?.addEventListener('click', () => vscode.postMessage({ type: 'close' }));
+    document.getElementById('model')?.addEventListener('click', () => vscode.postMessage({ type: 'chooseModel' }));
+    document.getElementById('body')?.addEventListener('click', onBodyClick);
+    // Esc anywhere closes the window (and returns to the chat).
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !e.isComposing) {
+        e.preventDefault();
+        vscode.postMessage({ type: 'close' });
+      }
+    });
   }
 
   function autosize() {
-    // Empty: one line (a long placeholder must not grow the field).
     input.style.height = '';
     if (input.value) {
       input.style.height = 'auto';
-      input.style.height = Math.min(input.scrollHeight, 140) + 'px';
+      input.style.height = Math.min(input.scrollHeight, 160) + 'px';
     }
   }
 
   function updateSend() {
-    document.getElementById('send')?.toggleAttribute('disabled', !input.value.trim());
-    document.body.classList.toggle('has-text', input.value.length > 0);
+    const btn = /** @type {HTMLButtonElement | null} */ (document.getElementById('send'));
+    if (!btn) {
+      return;
+    }
+    if (busy()) {
+      btn.innerHTML = icon.stop;
+      btn.title = S.stop || 'Stop';
+      btn.setAttribute('aria-label', btn.title);
+      btn.classList.add('stop');
+      btn.disabled = false;
+    } else {
+      btn.innerHTML = icon.send;
+      btn.title = S.send || 'Send';
+      btn.setAttribute('aria-label', btn.title);
+      btn.classList.remove('stop');
+      btn.disabled = !input.value.trim();
+    }
   }
 
   function send() {
+    if (busy() && !input.value.trim()) {
+      vscode.postMessage({ type: 'stop' });
+      return;
+    }
     const q = input.value.trim();
     if (!q) {
       return;
@@ -282,7 +298,6 @@
     draft = '';
     persist();
     autosize();
-    updateSend();
   }
 
   /** @param {string} [prefill] */
@@ -299,22 +314,36 @@
     input.setSelectionRange(end, end);
   }
 
+  function renderHeader() {
+    const title = document.getElementById('title');
+    if (title) {
+      title.textContent = header.title || S.noSession || '';
+      title.title = header.title || '';
+      title.classList.toggle('none', !header.title);
+    }
+    const model = document.getElementById('model');
+    if (model) {
+      model.innerHTML = `${icon.model}<span>${esc(header.model || S.chooseModel || '')}</span>`;
+      model.title = `${header.modelNote ? header.modelNote + ' · ' : ''}${S.modelTitle || ''}`;
+      model.classList.toggle('unset', !header.model);
+    }
+  }
+
   function renderEmpty() {
     return `<div class="empty">
       <div class="empty-icon" aria-hidden="true">${icon.aside}</div>
-      <div><p class="empty-title">${t('emptyTitle')}</p>
-      <p class="empty-body">${t('emptyBody')}</p></div>
+      <p class="empty-title">${t('emptyTitle')}</p>
+      <p class="empty-body">${t('emptyBody')}</p>
     </div>`;
   }
 
-  /** @param {any} c */
-  function answerHtml(c) {
+  function answerHtml() {
+    const c = card;
     if (c.status === 'thinking' || (c.status === 'streaming' && !c.answer)) {
       return `<p class="thinking">${t('thinking')}<span class="dots" aria-hidden="true"><i></i><i></i><i></i></span></p>`;
     }
     let h = c.answer ? markdown(c.answer) : '';
     if (c.status === 'streaming') {
-      // Caret at the end of the last text block (not on a line of its own).
       const caret = '<span class="caret" aria-hidden="true"></span>';
       const m = /<\/(?:p|li|h\d|blockquote)>(?:<\/(?:ul|ol)>)?$/.exec(h);
       h = m ? h.slice(0, m.index) + caret + h.slice(m.index) : h + caret;
@@ -328,132 +357,75 @@
     return h;
   }
 
-  /** @param {any} c */
-  function metaHtml(c) {
-    const meta = [];
+  function footHtml() {
+    const c = card;
+    const parts = [];
     if (c.context) {
-      meta.push(t('context', c.context));
+      parts.push(t('context', c.context));
     }
     if (c.model) {
-      meta.push(c.modelNote ? `${esc(c.model)} (${esc(c.modelNote)})` : esc(c.model));
+      parts.push(esc(c.model));
     }
-    meta.push(t('notMixed'));
-    return meta.join(' <span class="sep" aria-hidden="true">·</span> ');
+    const copy =
+      c.answer && !busy()
+        ? `<button type="button" class="tool" data-act="copy" title="${t('copyAnswer')}" aria-label="${t('copyAnswer')}">${icon.copy}<span>${t('copy')}</span></button>`
+        : '';
+    return `<p class="meta">${parts.join(' <span class="sep" aria-hidden="true">·</span> ')}</p>${copy}`;
   }
 
-  /** @param {any} c */
-  function actionsHtml(c) {
-    if (busyOf(c)) {
-      return `<button type="button" class="tool" data-act="cancel">${icon.stop}<span>${t('stop')}</span></button>`;
-    }
-    const acts = [];
-    if (c.fix === 'openSettings') {
-      acts.push(`<button type="button" class="tool primary" data-act="openSettings">${icon.gear}<span>${t('openSettings')}</span></button>`);
-    }
-    if (c.answer && c.status !== 'noModel') {
-      acts.push(
-        `<button type="button" class="tool" data-act="copy" title="${t('copyAnswer')}" aria-label="${t('copyAnswer')}">${icon.copy}<span>${t('copy')}</span></button>`,
-      );
-    }
-    return acts.join('');
-  }
-
-  /** @param {any} c */
-  function cardHtml(c) {
-    return `<article class="card st-${esc(c.status)}" id="c-${esc(c.id)}" data-id="${esc(c.id)}" aria-labelledby="q-${esc(c.id)}">
-      <div class="head">
-        <h2 class="q" id="q-${esc(c.id)}"><span class="tag" aria-hidden="true">btw</span><span class="sr-only">${t('question')}: </span>${esc(c.question)}</h2>
-        <div class="actions">${actionsHtml(c)}</div>
-      </div>
-      <div class="a md" aria-busy="${busyOf(c)}">${answerHtml(c)}</div>
-      <p class="meta"${c.context || c.model ? '' : ' hidden'}>${metaHtml(c)}</p>
-    </article>`;
-  }
-
-  function nearBottom() {
-    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
-  }
-
-  function scrollToBottom() {
-    scroller.scrollTop = scroller.scrollHeight;
-  }
-
-  function renderAll() {
-    list.innerHTML = cards.length ? cards.map(cardHtml).join('') : renderEmpty();
-    document.body.classList.toggle('is-empty', cards.length === 0);
-    document.getElementById('clear')?.toggleAttribute('disabled', cards.length === 0);
-    scrollToBottom();
-  }
-
-  /** @param {any} c */
-  function renderCard(c) {
-    const stick = nearBottom();
-    const el = document.getElementById(`c-${c.id}`);
-    if (!el) {
-      if (!list.querySelector('.card')) {
-        list.innerHTML = '';
-        document.body.classList.remove('is-empty');
-      }
-      list.insertAdjacentHTML('beforeend', cardHtml(c));
-      document.getElementById('clear')?.removeAttribute('disabled');
-      scrollToBottom();
+  function renderBody() {
+    const body = document.getElementById('body');
+    if (!body) {
       return;
     }
-    el.className = `card st-${c.status}`;
-    const a = el.querySelector('.a');
-    if (a) {
-      a.innerHTML = answerHtml(c);
-      a.setAttribute('aria-busy', String(busyOf(c)));
+    if (!card) {
+      body.innerHTML = renderEmpty();
+      updateSend();
+      return;
     }
-    const meta = el.querySelector('.meta');
-    if (meta) {
-      meta.innerHTML = metaHtml(c);
-      meta.toggleAttribute('hidden', !(c.context || c.model));
-    }
-    const acts = el.querySelector('.actions');
-    if (acts) {
-      const html = actionsHtml(c);
-      if (acts.getAttribute('data-html') !== html) {
-        const focused = acts.contains(document.activeElement)
-          ? /** @type {HTMLElement} */ (document.activeElement).getAttribute('data-act')
-          : null;
-        acts.innerHTML = html;
-        acts.setAttribute('data-html', html);
-        if (focused) {
-          /** @type {HTMLElement | null} */ (acts.querySelector(`[data-act="${focused}"]`) || acts.querySelector('[data-act]'))?.focus();
-        }
+    let el = document.getElementById('card');
+    if (!el || el.getAttribute('data-id') !== card.id) {
+      body.innerHTML = `<article class="card" id="card" data-id="${esc(card.id)}" aria-labelledby="q">
+        <h2 class="q" id="q"></h2>
+        <div class="a md" id="answer"></div>
+        <div class="foot" id="foot"></div>
+      </article>`;
+      el = document.getElementById('card');
+      const q = document.getElementById('q');
+      if (q) {
+        q.textContent = card.question;
       }
     }
-    if (stick) {
-      scrollToBottom();
+    const a = document.getElementById('answer');
+    if (a) {
+      a.innerHTML = answerHtml();
+      a.setAttribute('aria-busy', String(busy()));
     }
+    const foot = document.getElementById('foot');
+    if (foot) {
+      foot.innerHTML = footHtml();
+      foot.hidden = !(card.context || card.model || card.answer);
+    }
+    el?.classList.toggle('busy', busy());
+    updateSend();
   }
 
-  function scheduleDirty() {
+  function schedule() {
     if (frame) {
       return;
     }
     frame = requestAnimationFrame(() => {
       frame = 0;
-      for (const id of dirty) {
-        const c = cards.find((x) => x.id === id);
-        if (c) {
-          renderCard(c);
-        }
-      }
-      dirty.clear();
+      renderBody();
     });
   }
 
   /** @param {MouseEvent} e */
-  function onListClick(e) {
+  function onBodyClick(e) {
     const btn = /** @type {HTMLElement | null} */ (/** @type {HTMLElement} */ (e.target).closest('[data-act]'));
-    if (!btn) {
+    if (!btn || !card) {
       return;
     }
-    const cardEl = btn.closest('.card');
-    const id = cardEl ? cardEl.getAttribute('data-id') : null;
-    const c = cards.find((x) => x.id === id);
     switch (btn.getAttribute('data-act')) {
       case 'copyCode': {
         const code = btn.closest('.code')?.querySelector('pre code');
@@ -464,18 +436,8 @@
         return;
       }
       case 'copy':
-        if (c) {
-          vscode.postMessage({ type: 'copy', text: c.answer });
-          flashCopied(btn);
-        }
-        return;
-      case 'cancel':
-        if (c) {
-          vscode.postMessage({ type: 'cancel', id: c.id });
-        }
-        return;
-      case 'openSettings':
-        vscode.postMessage({ type: 'openSettings' });
+        vscode.postMessage({ type: 'copy', text: card.answer });
+        flashCopied(btn);
         return;
     }
   }
@@ -516,13 +478,21 @@
     switch (msg.type) {
       case 'init':
         S = msg.strings || {};
-        cards = Array.isArray(msg.cards) ? msg.cards : [];
+        header = msg.header || {};
+        card = msg.card || null;
         if (!built) {
           build();
         }
-        renderAll();
+        renderHeader();
+        renderBody();
         if (msg.focus) {
           focusInput(msg.focus.prefill);
+        }
+        return;
+      case 'header':
+        header = msg.header || {};
+        if (built) {
+          renderHeader();
         }
         return;
       case 'focus':
@@ -531,42 +501,27 @@
         }
         return;
       case 'card': {
-        const i = cards.findIndex((c) => c.id === msg.card.id);
-        const prev = i >= 0 ? cards[i] : undefined;
-        if (i >= 0) {
-          cards[i] = msg.card;
-        } else {
-          cards.push(msg.card);
-        }
+        const was = card && card.id === msg.card.id ? card.status : undefined;
+        card = msg.card;
         if (built) {
-          dirty.add(msg.card.id);
-          scheduleDirty();
-          if (prev && prev.status !== msg.card.status && msg.card.status === 'done') {
+          schedule();
+          if (was && was !== 'done' && card.status === 'done') {
             live.textContent = S.answerReady || '';
           }
         }
         return;
       }
       case 'delta': {
-        const c = cards.find((x) => x.id === msg.id);
         const at = Number(msg.at);
-        if (c && Number.isInteger(at) && at >= 0 && at <= (c.answer || '').length) {
-          c.answer = (c.answer || '').slice(0, at) + msg.text;
-          if (c.status === 'thinking') {
-            c.status = 'streaming';
+        if (card && card.id === msg.id && Number.isInteger(at) && at >= 0 && at <= (card.answer || '').length) {
+          card.answer = (card.answer || '').slice(0, at) + msg.text;
+          if (card.status === 'thinking') {
+            card.status = 'streaming';
           }
-          dirty.add(c.id);
-          scheduleDirty();
+          schedule();
         }
         return;
       }
-      case 'clear':
-        cards = [];
-        if (built) {
-          renderAll();
-          input.focus();
-        }
-        return;
     }
   });
 

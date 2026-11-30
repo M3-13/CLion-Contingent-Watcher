@@ -11,20 +11,25 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.wm.IdeFrame
 import com.intellij.util.concurrency.AppExecutorUtil
 import io.github.m313.contingentwatcher.btw.CopilotApi
+import io.github.m313.contingentwatcher.core.ActivityBook
 import io.github.m313.contingentwatcher.core.Appearance
 import io.github.m313.contingentwatcher.core.Cycles
+import io.github.m313.contingentwatcher.core.DisplayOptions
 import io.github.m313.contingentwatcher.core.Forecast
 import io.github.m313.contingentwatcher.core.ForecastCalc
 import io.github.m313.contingentwatcher.core.MetricsCalc
 import io.github.m313.contingentwatcher.core.QuotaSnapshot
+import io.github.m313.contingentwatcher.core.RefreshTiming
 import io.github.m313.contingentwatcher.core.Surplus
 import io.github.m313.contingentwatcher.core.Time
 import io.github.m313.contingentwatcher.core.Tips
+import io.github.m313.contingentwatcher.core.WorkDays
 import io.github.m313.contingentwatcher.l10n.L10n
 import io.github.m313.contingentwatcher.ui.DashboardStrings
 import io.github.m313.contingentwatcher.ui.SignInFlow
 import io.github.m313.contingentwatcher.ui.Ui
 import java.time.LocalDate
+import java.time.ZoneOffset
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -54,6 +59,15 @@ class ContingentService : Disposable {
 
     private val started = AtomicBoolean(false)
     private val inFlight = AtomicBoolean(false)
+
+    /** Start of the last refresh attempt (epoch ms), for the interval check. */
+    @Volatile
+    private var lastAttempt = 0L
+
+    /** A user-triggered refresh is running (spinner in the status bar and the dashboard). */
+    @Volatile
+    var refreshing: Boolean = false
+        private set
     private var timer: ScheduledFuture<*>? = null
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
@@ -95,17 +109,19 @@ class ContingentService : Disposable {
 
     private fun schedule() {
         timer?.cancel(false)
-        val minutes = settings.refreshIntervalMinutes.toLong()
+        // Check every minute whether the interval is due. Unlike a plain interval
+        // timer this stays correct after sleep/standby and while the IDE is in
+        // the background or another window has focus.
         timer = AppExecutorUtil.getAppScheduledExecutorService().scheduleWithFixedDelay(
-            {
-                // Don't poll while the IDE is in the background; refresh on focus instead.
-                if (ApplicationManager.getApplication().isActive) refresh()
-            },
-            minutes,
-            minutes,
+            { if (refreshDue(System.currentTimeMillis())) refresh() },
+            1,
+            1,
             TimeUnit.MINUTES,
         )
     }
+
+    /** True if the refresh interval has elapsed since the last attempt. */
+    fun refreshDue(now: Long): Boolean = RefreshTiming.isDue(lastAttempt, now, settings.refreshIntervalMinutes)
 
     private var lastInterval = -1
     private var lastUnit = ""
@@ -153,7 +169,32 @@ class ContingentService : Disposable {
         }
     }
 
+    /** User-triggered refresh: shows a spinner until done (at least briefly, so it's noticeable). EDT. */
+    fun manualRefresh(done: (() -> Unit)? = null) {
+        refreshing = true
+        render()
+        val started = System.currentTimeMillis()
+        refresh {
+            val rest = MIN_SPINNER_MS - (System.currentTimeMillis() - started)
+            val finish = Runnable {
+                refreshing = false
+                render()
+                done?.invoke()
+            }
+            if (rest > 0) {
+                AppExecutorUtil.getAppScheduledExecutorService().schedule(
+                    Runnable { ApplicationManager.getApplication().invokeLater(finish, ModalityState.any()) },
+                    rest,
+                    TimeUnit.MILLISECONDS,
+                )
+            } else {
+                finish.run()
+            }
+        }
+    }
+
     private fun doRefresh() {
+        lastAttempt = System.currentTimeMillis()
         val res = QuotaService.fetch()
         provider = res.target.provider
         when (res) {
@@ -226,6 +267,7 @@ class ContingentService : Disposable {
         val model = linkedMapOf<String, Any?>(
             "state" to state,
             "stale" to (v is ViewState.Error && v.stale != null),
+            "refreshing" to refreshing,
             "errorMessage" to (v as? ViewState.Error)?.message,
             "provider" to provider,
             "locale" to L10n.language,
@@ -244,7 +286,8 @@ class ContingentService : Disposable {
                 ),
             "settings" to linkedMapOf(
                 "display" to settings.display,
-                "countWeekends" to s.countWeekends,
+                "workDays" to settings.workDays,
+                "ticketUrl" to settings.ticketUrl,
                 "reserve" to settings.reserve.toInt(),
                 "thresholds" to settings.thresholds.map { it.toInt() },
                 "warningsEnabled" to s.warningsEnabled,
@@ -258,10 +301,7 @@ class ContingentService : Disposable {
                 "copilotSnoozeAvailable" to copilot.snoozeAvailable,
                 "refreshIntervalMinutes" to settings.refreshIntervalMinutes,
                 "apiUrl" to s.apiUrl,
-                "preferredModels" to settings.preferredModels,
                 "btwIncludeChat" to s.btwIncludeChat,
-                "btwModel" to (if (s.btwModel == "included") "included" else "chat"),
-                "btwOpenIn" to (if (s.btwOpenIn == "window") "window" else "side"),
                 "unit" to (s.unit.takeIf { it == "credits" || it == "requests" } ?: "auto"),
                 "accent" to settings.accent,
                 "statusBarIcon" to settings.iconStyle.id,
@@ -306,7 +346,7 @@ class ContingentService : Disposable {
                 "bufferDays" to m.bufferDays,
                 "streakDays" to m.streakDays,
                 "daily" to m.daily.map {
-                    mapOf("date" to it.date, "used" to it.used, "weekend" to it.weekend, "estimated" to it.estimated, "exhausted" to it.exhausted)
+                    mapOf("date" to it.date, "used" to it.used, "offDay" to it.offDay, "estimated" to it.estimated, "exhausted" to it.exhausted)
                 },
                 "planPerDay" to m.planPerDay,
                 "demand" to m.demand?.let { mapOf("estimate" to it.estimate, "overBy" to it.overBy, "exhaustedOn" to it.exhaustedOn) },
@@ -345,7 +385,9 @@ class ContingentService : Disposable {
         fun label(resetDate: String): String {
             val r = Time.parse(resetDate) ?: return resetDate
             val d = Time.utc(r)
-            return Format.monthLabel(Time.utcDate(d.year, d.monthValue - 1, maxOf(1, d.dayOfMonth)))
+            // The date is built in UTC, so format it in UTC too (in local time west
+            // of UTC, 1 Nov 00:00Z would still be October).
+            return Format.monthLabel(Time.utcDate(d.year, d.monthValue - 1, maxOf(1, d.dayOfMonth)), ZoneOffset.UTC)
         }
         fun cycleMap(c: io.github.m313.contingentwatcher.core.CycleSummary, isCurrent: Boolean) = linkedMapOf(
             "label" to label(c.resetDate),
@@ -367,24 +409,81 @@ class ContingentService : Disposable {
         return mapOf("cycles" to cycles.take(6))
     }
 
+    /**
+     * What was worked on (see dashboard.js): `current` is the unit in progress,
+     * `items` the finished work, newest first, grouped by ticket.
+     */
     private fun activitySection(): Map<String, Any?> {
-        val (items, isActive) = ActivityTracker.instance.snapshot()
+        val (state, key) = ActivityTracker.instance.snapshot()
+        val opts = DisplayOptions(
+            ticketPattern = ActivityBook.compileTicketPattern(settings.state.ticketPattern),
+            ticketUrl = settings.ticketUrl,
+            // Old per-branch/per-day items keep their old title.
+            legacyTitle = { u -> if (u.day != null) "${u.branch ?: u.repo} · ${Format.fmtDate(u.start)}" else (u.branch ?: u.repo) },
+        )
+        val cur = ActivityBook.currentWork(state, key, opts)
         return mapOf(
             "enabled" to settings.state.activityEnabled,
-            "items" to items.take(50).map { i ->
-                mapOf(
+            "current" to cur?.let { c ->
+                linkedMapOf(
+                    "title" to (c.title ?: L10n.t("Uncommitted work on {0}", c.branch ?: c.repo ?: "")),
+                    "ticket" to c.ticket,
+                    "ticketUrl" to c.ticketUrl,
+                    "manual" to c.manual,
+                    "repo" to c.repo,
+                    "branch" to c.branch,
+                    "startedAt" to c.startedAt,
+                    "activeMinutes" to c.activeMinutes,
+                    "used" to c.used,
+                )
+            },
+            "items" to ActivityBook.buildItems(state.units, opts).map { i ->
+                linkedMapOf(
                     "id" to i.id,
-                    "title" to (if (i.day != null) "${i.branch ?: i.repo} · ${Format.fmtDate(i.start)}" else (i.branch ?: i.repo)),
-                    "detail" to i.detail,
+                    "title" to i.title,
+                    "ticket" to i.ticket,
+                    "ticketUrl" to i.ticketUrl,
+                    "details" to i.details,
+                    "kind" to i.kind,
                     "repo" to i.repo,
+                    "branch" to i.branch,
                     "start" to i.start,
                     "end" to i.end,
-                    "activeMinutes" to Math.round(i.activeMs / 60_000.0),
-                    "used" to Math.round(i.used * 10) / 10.0,
-                    "active" to isActive(i),
+                    "activeMinutes" to i.activeMinutes,
+                    "used" to i.used,
+                    "commits" to i.commits,
                 )
             },
         )
+    }
+
+    /** Asks for a task name (or ticket id) and starts it; a running task is finished first. EDT. */
+    fun startTask(project: Project?) {
+        val running = ActivityTracker.instance.manualTask
+        val name = Messages.showInputDialog(
+            project,
+            if (running != null) {
+                L10n.t("\"{0}\" is still running and will be finished first.", running.name)
+            } else {
+                L10n.t("Until you finish it, all active time and allowance usage count for this task.")
+            } + "\n" + L10n.t("Task name or ticket id, e.g. PROJ-123"),
+            L10n.t("Start task"),
+            null,
+            "",
+            object : com.intellij.openapi.ui.InputValidatorEx {
+                override fun checkInput(inputString: String?) = !inputString.isNullOrBlank()
+                override fun canClose(inputString: String?) = checkInput(inputString)
+                override fun getErrorText(inputString: String?) = if (inputString.isNullOrBlank()) L10n.t("Please enter a name.") else null
+            },
+        )
+        if (!name.isNullOrBlank()) {
+            ApplicationManager.getApplication().executeOnPooledThread { ActivityTracker.instance.startTask(name) }
+        }
+    }
+
+    /** Finishes the running manual task. */
+    fun finishTask() {
+        if (ActivityTracker.instance.finishTask() == null) Notifier.info(L10n.t("No task is running."))
     }
 
     private fun githubUrl(url: String): String {
@@ -398,7 +497,7 @@ class ContingentService : Disposable {
     /** Handles a dashboard command (EDT). */
     fun onCommand(command: String, project: Project?) {
         when (command) {
-            "refresh" -> refresh()
+            "refresh" -> manualRefresh()
             "signIn" -> signIn(project)
             "showLog" -> Ui.showLog(project)
             "openSettings" -> Ui.openSettings(project)
@@ -426,6 +525,8 @@ class ContingentService : Disposable {
                 )
                 if (ok == Messages.YES) ActivityTracker.instance.clear()
             }
+            "startTask" -> startTask(project)
+            "finishTask" -> finishTask()
             "snoozeCompletions" -> CopilotOptions.snooze(project)
             "btw" -> Ui.openBtw(project, focusInput = true)
             "openWalkthrough" -> Ui.showGettingStarted(project)
@@ -455,7 +556,10 @@ class ContingentService : Disposable {
         settings.update { s ->
             when (key) {
                 "display" -> (value as? String)?.takeIf { it in listOf("remaining", "used", "percent", "dailyBudget") }?.let { s.display = it }
-                "countWeekends" -> s.countWeekends = value == true
+                // At least one work day; stored as ids (mon, tue, …).
+                "workDays" -> WorkDays.idsOf(value)?.let { s.workDays = it.toMutableList() }
+                // Links only to http(s) pages; anything else clears the template.
+                "ticketUrl" -> s.ticketUrl = (value as? String)?.trim()?.takeIf { HTTP_URL.matches(it) } ?: ""
                 "reserve" -> s.reserve = maxOf(0, (value as? Number)?.toInt() ?: value.toString().toDoubleOrNull()?.toInt() ?: 0)
                 "thresholds" -> (value as? List<*>)?.let { list ->
                     s.thresholds = list.mapNotNull { (it as? Number)?.toDouble() ?: it?.toString()?.toDoubleOrNull() }
@@ -473,15 +577,9 @@ class ContingentService : Disposable {
                 "refreshIntervalMinutes" -> s.refreshIntervalMinutes = ((value as? Number)?.toInt() ?: value.toString().toDoubleOrNull()?.toInt() ?: 10).coerceIn(2, 120)
                 "apiUrl" -> s.apiUrl = (value as? String)?.trim() ?: ""
                 "unit" -> s.unit = (value as? String)?.takeIf { it == "credits" || it == "requests" } ?: "auto"
-                "btwOpenIn" -> s.btwOpenIn = if (value == "window") "window" else "side"
-                "btwModel" -> s.btwModel = if (value == "included") "included" else "chat"
                 "btwIncludeChat" -> s.btwIncludeChat = value == true
-                "preferredModels" -> (value as? List<*>)?.let { list ->
-                    s.preferredModels = list.mapNotNull { it?.toString()?.trim()?.ifEmpty { null } }.distinct().toMutableList()
-                }
             }
         }
-        if (key == "btwOpenIn") Ui.applyBtwOpenIn()
     }
 
     override fun dispose() {
@@ -489,6 +587,10 @@ class ContingentService : Disposable {
     }
 
     companion object {
+        /** A manual refresh shows its spinner at least this long. */
+        private const val MIN_SPINNER_MS = 600L
+        private val HTTP_URL = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE)
+
         private const val BILLING_URL = "https://github.com/settings/billing"
         private const val COPILOT_SETTINGS_URL = "https://github.com/settings/copilot"
 

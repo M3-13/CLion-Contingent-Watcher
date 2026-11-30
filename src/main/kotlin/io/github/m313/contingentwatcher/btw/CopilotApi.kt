@@ -168,7 +168,7 @@ object CopilotApi {
             throw ApiException(
                 when (res.status) {
                     403, 429 -> L10n.t("The request was blocked (content filter or quota).")
-                    404 -> L10n.t("The model was not found. It may have been retired; check your preferred models setting.")
+                    404 -> L10n.t("The model was not found. It may have been retired; choose another model.")
                     else -> L10n.t("The model request failed: {0}", "HTTP ${res.status}")
                 },
             )

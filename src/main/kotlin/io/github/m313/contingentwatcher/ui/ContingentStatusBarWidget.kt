@@ -137,7 +137,12 @@ class ContingentStatusBarWidget(private val project: Project) : CustomStatusBarW
     }
 
     private fun set(icon: Icon?, text: String, tooltip: String) {
-        label.icon = icon
+        // A user-triggered refresh shows a spinner next to the fill level until it is done.
+        label.icon = if (ContingentService.instance.refreshing) {
+            if (icon != null) com.intellij.ui.RowIcon(icon, com.intellij.ui.AnimatedIcon.Default.INSTANCE) else com.intellij.ui.AnimatedIcon.Default.INSTANCE
+        } else {
+            icon
+        }
         label.text = text
         label.toolTipText = "<html>$tooltip</html>"
     }
